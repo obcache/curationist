@@ -150,7 +150,7 @@ export const OutputLogPanel: React.FC<OutputLogPanelProps> = ({
   }
 
   return (
-    <div className="output-log-drawer" style={{ height }}>
+    <div className="output-log-drawer" style={{ height }} data-tutorial-id="output-log-panel">
       <div
         className="splitter-handle-horizontal"
         onMouseDown={startResize}

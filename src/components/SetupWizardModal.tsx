@@ -121,7 +121,18 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = ({
   }
 
   return (
-    <div className="modal-backdrop" onClick={() => void handleFinishOrSkip(false)}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && e.currentTarget.dataset.backdropDown === '1') {
+          void handleFinishOrSkip(false)
+        }
+        e.currentTarget.dataset.backdropDown = '0'
+      }}
+    >
       <div
         className="modal-window"
         style={{
@@ -131,6 +142,7 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = ({
           boxShadow: '0 22px 60px rgba(0, 0, 0, 0.72)'
         }}
         onClick={(e) => e.stopPropagation()}
+        data-tutorial-id="setup-wizard-modal"
       >
         <div
           className="modal-header"

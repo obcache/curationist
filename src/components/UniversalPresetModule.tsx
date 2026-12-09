@@ -8,33 +8,63 @@ import {
   SkipBack,
   SkipForward,
   Sparkles,
+  Square,
   X
 } from 'lucide-react'
 import { DetachablePortal } from './DetachablePortal'
 import { ObsLedToggle, ObsVideoSettingsModal } from './ObsSourceSettingsModal'
-import type { ObsConnectionState, ObsQueue, ObsStatus, PresetWorkspaceState } from '../types'
+import type { UcsPluginTelemetry } from './UcsSummaryModule'
+import type {
+  EffectiveLocalPlaybackConfig,
+  LayerInstance,
+  ObsConnectionState,
+  ObsQueue,
+  ObsStatus,
+  PresetWorkspaceState
+} from '../types'
 
 interface UniversalPresetModuleProps {
   presetState: PresetWorkspaceState
+  localPresetConfig?: EffectiveLocalPlaybackConfig['preset']
+  localAudioTrackNonce?: number
+  layers?: LayerInstance[]
+  selectedLayerId?: string
+  liveByLayerId?: Record<string, boolean>
+  onSelectLayerId?: (layerId: string) => void
+  onCreateLayer?: () => void
+  onManageLayers?: () => void
   obsVideoMode: boolean
   onToggleObsVideoMode: () => void
   obsConnection: ObsConnectionState
   selectedObsVideoSourceId: string
   onSelectObsVideoSourceId: (id: string) => void
+  onObsDriverSettingsSaved?: () => void
   onNotify: (msg: string) => void
   performanceMode?: boolean
+  onTelemetryChange?: (telemetry: UcsPluginTelemetry) => void
 }
 
 export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
   presetState,
+  localPresetConfig,
+  localAudioTrackNonce = 0,
+  layers = [],
+  selectedLayerId = 'P01',
+  liveByLayerId = {},
+  onSelectLayerId,
+  onCreateLayer,
+  onManageLayers,
   obsVideoMode,
   onToggleObsVideoMode,
   obsConnection,
   selectedObsVideoSourceId,
   onSelectObsVideoSourceId,
+  onObsDriverSettingsSaved,
   onNotify,
-  performanceMode = false
+  performanceMode = false,
+  onTelemetryChange
 }) => {
+  const prevAudioNonceRef = useRef<number>(localAudioTrackNonce)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -52,6 +82,18 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
   const [detached, setDetached] = useState(false)
   const [maximized, setMaximized] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
+  const [holdingStop, setHoldingStop] = useState(false)
+  const [stoppedFlash, setStoppedFlash] = useState(false)
+  const stopVisualTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const stopFireTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const stopFiredRef = useRef(false)
+
+  // Pause local visualizer preview when attaching to OBS so detaching back never auto-resumes
+  useEffect(() => {
+    if (obsVideoMode) {
+      setLocalPlaying(false)
+    }
+  }, [obsVideoMode])
 
   const videoSources = useMemo(
     () => obsConnection.sources.filter((s) => s.kind === 'video'),
@@ -63,9 +105,19 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
       ? selectedObsVideoSourceId
       : videoSources[0]?.sourceId || ''
 
+  const currentLayer = useMemo(
+    () => layers.find((l) => l.id === selectedLayerId) || layers[0] || null,
+    [layers, selectedLayerId]
+  )
+  const activeLayerCode = currentLayer?.code || selectedLayerId || 'P01'
+
   const localPlaylistPresets = useMemo(() => {
     const activePl =
-      presetState.playlists.find((p) => p.isActiveDat) || presetState.playlists[0] || null
+      (currentLayer?.stagedPlaylistId &&
+        presetState.playlists.find((p) => p.id === currentLayer.stagedPlaylistId)) ||
+      presetState.playlists.find((p) => p.isActiveDat) ||
+      presetState.playlists[0] ||
+      null
     if (activePl && activePl.items && activePl.items.length > 0) {
       return activePl.items.map((it) => ({
         id: it.presetId || it.id,
@@ -78,7 +130,7 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
       label: p.label,
       path: p.managedPath || p.originalPath
     }))
-  }, [presetState])
+  }, [presetState, currentLayer?.stagedPlaylistId])
 
   const localPreset =
     localPlaylistPresets.length > 0
@@ -87,6 +139,77 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
             localPlaylistPresets.length
         ]
       : null
+
+  const localNextPreset =
+    localPlaylistPresets.length > 1
+      ? localPlaylistPresets[
+          (((localIndex + 1) % localPlaylistPresets.length) + localPlaylistPresets.length) %
+            localPlaylistPresets.length
+        ]
+      : localPreset
+
+  const pickNextLocalPresetIndex = useCallback(
+    (curIdx: number, isAutoAdvance: boolean): number | null => {
+      const len = localPlaylistPresets.length
+      if (len === 0) return null
+      const shuffle = Boolean(localPresetConfig?.shuffle)
+      const loop = localPresetConfig?.loop !== false
+      if (shuffle && len > 1) {
+        let nextIdx = curIdx
+        for (let i = 0; i < 8 && nextIdx === curIdx; i++) {
+          nextIdx = Math.floor(Math.random() * len)
+        }
+        return nextIdx === curIdx ? (curIdx + 1) % len : nextIdx
+      }
+      if (isAutoAdvance && !loop && curIdx >= len - 1) return null
+      return (curIdx + 1) % len
+    },
+    [localPlaylistPresets.length, localPresetConfig?.shuffle, localPresetConfig?.loop]
+  )
+
+  // Local preset auto-advance timer when LIVE Visualizer is OFF
+  useEffect(() => {
+    if (obsVideoMode || !localPlaying || !localPresetConfig?.autoAdvance) return
+    if (localPlaylistPresets.length <= 1) return
+    const intervalMs = Math.max(3000, (localPresetConfig.intervalSec || 15) * 1000)
+    const timer = setInterval(() => {
+      setLocalIndex((cur) => {
+        const nextIdx = pickNextLocalPresetIndex(cur, true)
+        if (nextIdx === null) {
+          setLocalPlaying(false)
+          return cur
+        }
+        return nextIdx
+      })
+    }, intervalMs)
+    return () => clearInterval(timer)
+  }, [
+    obsVideoMode,
+    localPlaying,
+    localPresetConfig?.autoAdvance,
+    localPresetConfig?.intervalSec,
+    localPlaylistPresets.length,
+    pickNextLocalPresetIndex
+  ])
+
+  // Advance local preset when local audio song changes (if configured)
+  useEffect(() => {
+    if (localAudioTrackNonce === prevAudioNonceRef.current) return
+    prevAudioNonceRef.current = localAudioTrackNonce
+    if (obsVideoMode || !localPlaying || !localPresetConfig?.advanceOnSongChange) return
+    if (localPlaylistPresets.length <= 1) return
+    setLocalIndex((cur) => {
+      const nextIdx = pickNextLocalPresetIndex(cur, true)
+      return nextIdx !== null ? nextIdx : cur
+    })
+  }, [
+    localAudioTrackNonce,
+    obsVideoMode,
+    localPlaying,
+    localPresetConfig?.advanceOnSongChange,
+    localPlaylistPresets.length,
+    pickNextLocalPresetIndex
+  ])
 
   // Poll OBS Curationist Visualizer when OB mode is ON
   useEffect(() => {
@@ -169,6 +292,62 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
       (obsConnection.connected ? 'OBS Visualizer (Idle)' : 'OBS Disconnected')
     : localPreset?.label || 'No Preset Loaded'
   const effectivePlaying = obsVideoMode ? obsStatus?.state === 'playing' : localPlaying
+
+  // Emit live telemetry to UCS Summary LCD module
+  useEffect(() => {
+    if (!onTelemetryChange) return
+    if (obsVideoMode) {
+      const durSec =
+        (obsStatus?.durationMs ||
+          obsStatus?.presetIntervalMs ||
+          obsCurrentItem?.durationMs ||
+          0) / 1000
+      const curSec = (obsStatus?.cursorMs || 0) / 1000
+      const remSec = durSec > 0 ? Math.max(0, durSec - curSec) : null
+      const nextObsItem =
+        obsQueue?.upcoming?.[0] ?? (obsStatus?.loop && obsCurrentItem ? obsCurrentItem : null)
+      const currentLabel =
+        obsCurrentItem?.title || (obsConnection.connected ? 'IDLE' : 'OBS OFFLINE')
+      const nextLabel = nextObsItem?.title || localNextPreset?.label || '--'
+      const activeKey = obsCurrentItem
+        ? `obs:${obsCurrentItem.entryId || obsCurrentItem.mediaId || obsCurrentItem.title}`
+        : 'obs:idle'
+      onTelemetryChange({
+        kind: 'video',
+        activeKey,
+        isPlaying: obsStatus?.state === 'playing',
+        elapsedSec: curSec,
+        remainSec: remSec,
+        currentLabel,
+        nextLabel
+      })
+    } else {
+      onTelemetryChange({
+        kind: 'video',
+        activeKey: localPreset ? `local:${localPreset.id}:${localIndex}` : 'local:idle',
+        isPlaying: localPlaying,
+        elapsedSec: 0,
+        remainSec: null,
+        currentLabel: localPreset?.label || 'IDLE',
+        nextLabel: localNextPreset?.label || '--'
+      })
+    }
+  }, [
+    onTelemetryChange,
+    obsVideoMode,
+    obsConnection.connected,
+    obsStatus?.state,
+    obsStatus?.cursorMs,
+    obsStatus?.durationMs,
+    obsStatus?.presetIntervalMs,
+    obsStatus?.loop,
+    obsCurrentItem,
+    obsQueue?.upcoming,
+    localPreset,
+    localNextPreset,
+    localIndex,
+    localPlaying
+  ])
 
   const sendProjectMCmd = useCallback((cmd: Record<string, any>) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -287,14 +466,26 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
     if (!wsConnected || !effectivePath) return
     if (lastSentPathRef.current !== effectivePath) {
       lastSentPathRef.current = effectivePath
-      sendProjectMCmd({ type: 'load', path: effectivePath })
+      const transitionMs = !obsVideoMode ? (localPresetConfig?.transitionMs ?? 2500) : undefined
+      sendProjectMCmd({
+        type: 'load',
+        path: effectivePath,
+        ...(transitionMs !== undefined ? { hardCut: transitionMs <= 0, transitionMs } : {})
+      })
       if (effectivePlaying) {
         sendProjectMCmd({ type: 'play' })
       }
     }
-  }, [wsConnected, effectivePath, effectivePlaying, sendProjectMCmd])
+  }, [
+    wsConnected,
+    effectivePath,
+    effectivePlaying,
+    obsVideoMode,
+    localPresetConfig?.transitionMs,
+    sendProjectMCmd
+  ])
 
-  const sendObsCommand = async (action: 'play' | 'pause' | 'next' | 'previous') => {
+  const sendObsCommand = async (action: 'play' | 'pause' | 'stop' | 'next' | 'previous') => {
     if (!obsConnection.connected) {
       onNotify('OBS WebSocket is not connected. Open Preferences -> OBS Integration to connect.')
       return
@@ -314,6 +505,47 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
     }
   }
 
+  const clearStopTimers = () => {
+    if (stopVisualTimerRef.current) {
+      clearTimeout(stopVisualTimerRef.current)
+      stopVisualTimerRef.current = null
+    }
+    if (stopFireTimerRef.current) {
+      clearTimeout(stopFireTimerRef.current)
+      stopFireTimerRef.current = null
+    }
+    setHoldingStop(false)
+  }
+
+  const handleStopAndReset = () => {
+    setStoppedFlash(true)
+    setTimeout(() => setStoppedFlash(false), 380)
+    if (obsVideoMode) {
+      void sendObsCommand('stop')
+      onNotify(`Stopped ${activeLayerCode} OBS Visualizer & reset to 0:00`)
+      return
+    }
+    setLocalPlaying(false)
+    sendProjectMCmd({ type: 'pause' })
+    if (localPreset?.path) {
+      sendProjectMCmd({ type: 'load', path: localPreset.path, hardCut: true, transitionMs: 0 })
+      sendProjectMCmd({ type: 'pause' })
+    }
+    onNotify('Stopped local visualizer preview & reset to 0:00')
+  }
+
+  const handlePlayPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return
+    stopFiredRef.current = false
+    clearStopTimers()
+    stopVisualTimerRef.current = setTimeout(() => setHoldingStop(true), 120)
+    stopFireTimerRef.current = setTimeout(() => {
+      stopFiredRef.current = true
+      clearStopTimers()
+      handleStopAndReset()
+    }, 520)
+  }
+
   const handlePrev = () => {
     if (obsVideoMode) {
       void sendObsCommand('previous')
@@ -326,6 +558,11 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
   }
 
   const handleTogglePlay = () => {
+    clearStopTimers()
+    if (stopFiredRef.current) {
+      stopFiredRef.current = false
+      return
+    }
     if (obsVideoMode) {
       void sendObsCommand(obsStatus?.state === 'playing' ? 'pause' : 'play')
       return
@@ -341,8 +578,11 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
       return
     }
     if (localPlaylistPresets.length > 0) {
-      setLocalIndex((i) => (i + 1) % localPlaylistPresets.length)
-      setLocalPlaying(true)
+      const nextIdx = pickNextLocalPresetIndex(localIndex, false)
+      if (nextIdx !== null) {
+        setLocalIndex(nextIdx)
+        setLocalPlaying(true)
+      }
     }
   }
 
@@ -362,28 +602,51 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
   const renderSurface = (mode: 'compact' | 'expanded' | 'detached') => {
     const isLarge = mode !== 'compact'
     return (
-      <div className={`ucs-preview-card preset ${mode}`}>
+      <div className={`ucs-preview-card preset ${mode}`} data-tutorial-id="ucs-preset-module">
         <div className="ucs-preview-header">
           <div className="ucs-preview-label-group">
-            <span className="ucs-layer-badge preset">PRESETS</span>
-            <span className="ucs-preview-title" title={effectiveLabel}>
-              {effectiveLabel}
-            </span>
+            {mode === 'compact' ? (
+              <ObsLedToggle
+                active={obsVideoMode}
+                connected={obsConnection.connected}
+                kind="video"
+                layerCode={activeLayerCode}
+                layers={layers}
+                selectedLayerId={selectedLayerId}
+                liveByLayerId={liveByLayerId}
+                onSelectLayerId={onSelectLayerId}
+                onCreateLayer={onCreateLayer}
+                onManageLayers={onManageLayers}
+                onToggle={onToggleObsVideoMode}
+                onOpenSettings={() => setShowSettings(true)}
+              />
+            ) : (
+              <>
+                <span className="ucs-layer-badge preset" title={effectiveLabel}>
+                  VISUALS
+                </span>
+                <span className="ucs-preview-title" title={effectiveLabel}>
+                  {effectiveLabel}
+                </span>
+              </>
+            )}
           </div>
           <div className="ucs-preview-win-actions">
-            {obsVideoMode && (
+            {obsVideoMode && mode !== 'compact' && (
               <span className={`ucs-state-pill ${obsStatus?.state === 'playing' ? 'live' : ''}`}>
                 {(obsStatus?.state || 'IDLE').toUpperCase()}
               </span>
             )}
-            <button
-              type="button"
-              className="ucs-mini-btn"
-              onClick={handleToggleMaximize}
-              title={maximized ? 'Restore Preset Preview' : 'Maximize Preset Preview'}
-            >
-              {maximized ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
-            </button>
+            {mode !== 'compact' && (
+              <button
+                type="button"
+                className="ucs-mini-btn"
+                onClick={handleToggleMaximize}
+                title={maximized ? 'Restore Preset Preview' : 'Maximize Preset Preview'}
+              >
+                {maximized ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
+              </button>
+            )}
             <button
               type="button"
               className={`ucs-mini-btn ${detached ? 'active' : ''}`}
@@ -397,7 +660,7 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
                   : 'Detach Preset Preview into Separate Window'
               }
             >
-              {detached ? <X size={11} /> : <ExternalLink size={11} />}
+              {detached ? <X size={12} /> : <ExternalLink size={12} />}
             </button>
           </div>
         </div>
@@ -419,19 +682,30 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
           {!hasFrame && (
             <div className="ucs-preview-empty">
               <Sparkles size={isLarge ? 26 : 15} color="#a855f7" />
-              {isLarge && <span>{wsConnected ? 'Awaiting preset frame...' : 'Connecting projectM...'}</span>}
+              {isLarge && (
+                <span>{wsConnected ? 'Awaiting preset frame...' : 'Connecting projectM...'}</span>
+              )}
             </div>
           )}
         </div>
 
         <div className="ucs-preview-controls">
-          <ObsLedToggle
-            active={obsVideoMode}
-            connected={obsConnection.connected}
-            kind="video"
-            onToggle={onToggleObsVideoMode}
-            onOpenSettings={() => setShowSettings(true)}
-          />
+          {mode !== 'compact' && (
+            <ObsLedToggle
+              active={obsVideoMode}
+              connected={obsConnection.connected}
+              kind="video"
+              layerCode={activeLayerCode}
+              layers={layers}
+              selectedLayerId={selectedLayerId}
+              liveByLayerId={liveByLayerId}
+              onSelectLayerId={onSelectLayerId}
+              onCreateLayer={onCreateLayer}
+              onManageLayers={onManageLayers}
+              onToggle={onToggleObsVideoMode}
+              onOpenSettings={() => setShowSettings(true)}
+            />
+          )}
           <div className="ucs-transport-cluster">
             <button
               type="button"
@@ -440,16 +714,34 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
               disabled={obsVideoMode ? !obsConnection.connected : localPlaylistPresets.length === 0}
               title={obsVideoMode ? 'Previous Preset in OBS' : 'Previous Local Preset'}
             >
-              <SkipBack size={11} />
+              <SkipBack size={mode === 'compact' ? 13 : 11} />
             </button>
             <button
               type="button"
-              className={`ucs-transport-btn play ${effectivePlaying ? 'playing' : ''}`}
+              className={`ucs-transport-btn play ${effectivePlaying ? 'playing' : ''} ${
+                holdingStop ? 'holding-stop' : ''
+              } ${stoppedFlash ? 'stopped-flash' : ''}`}
+              onPointerDown={handlePlayPointerDown}
+              onPointerUp={clearStopTimers}
+              onPointerLeave={clearStopTimers}
+              onPointerCancel={clearStopTimers}
               onClick={handleTogglePlay}
               disabled={obsVideoMode ? !obsConnection.connected : !localPreset}
-              title={effectivePlaying ? 'Pause Visualizer' : 'Play Visualizer'}
+              title={
+                holdingStop
+                  ? 'Keep holding to Stop & reset to 0:00'
+                  : effectivePlaying
+                    ? 'Pause Visualizer (Long-click to Stop & reset to 0:00)'
+                    : 'Play Visualizer (Long-click to Stop & reset to 0:00)'
+              }
             >
-              {effectivePlaying ? <Pause size={11} /> : <Play size={11} />}
+              {holdingStop ? (
+                <Square size={mode === 'compact' ? 11 : 10} fill="currentColor" />
+              ) : effectivePlaying ? (
+                <Pause size={mode === 'compact' ? 13 : 11} />
+              ) : (
+                <Play size={mode === 'compact' ? 13 : 11} />
+              )}
             </button>
             <button
               type="button"
@@ -458,7 +750,7 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
               disabled={obsVideoMode ? !obsConnection.connected : localPlaylistPresets.length === 0}
               title={obsVideoMode ? 'Next Preset in OBS' : 'Next Local Preset'}
             >
-              <SkipForward size={11} />
+              <SkipForward size={mode === 'compact' ? 13 : 11} />
             </button>
           </div>
         </div>
@@ -481,6 +773,13 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
               active={obsVideoMode}
               connected={obsConnection.connected}
               kind="video"
+              layerCode={activeLayerCode}
+              layers={layers}
+              selectedLayerId={selectedLayerId}
+              liveByLayerId={liveByLayerId}
+              onSelectLayerId={onSelectLayerId}
+              onCreateLayer={onCreateLayer}
+              onManageLayers={onManageLayers}
               onToggle={onToggleObsVideoMode}
               onOpenSettings={() => setShowSettings(true)}
             />
@@ -508,7 +807,18 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
             <span className="ucs-layer-badge preset">PRESETS</span>
             <span className="ucs-detached-text">Maximized</span>
           </div>
-          <div className="ucs-maximized-overlay" onClick={() => setMaximized(false)}>
+          <div
+            className="ucs-maximized-overlay"
+            onMouseDown={(e) => {
+              e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+            }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget && e.currentTarget.dataset.backdropDown === '1') {
+                setMaximized(false)
+              }
+              e.currentTarget.dataset.backdropDown = '0'
+            }}
+          >
             <div className="ucs-maximized-stage" onClick={(e) => e.stopPropagation()}>
               {renderSurface('expanded')}
             </div>
@@ -525,6 +835,7 @@ export const UniversalPresetModule: React.FC<UniversalPresetModuleProps> = ({
           onSelectSourceId={onSelectObsVideoSourceId}
           onClose={() => setShowSettings(false)}
           onNotify={onNotify}
+          onSaved={onObsDriverSettingsSaved}
         />
       )}
     </>

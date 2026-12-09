@@ -27,15 +27,18 @@ import {
 import { ContextMenu, type ContextMenuEntry } from './ContextMenu'
 import { DockableSection } from './DockableSection'
 import { extractNormalizedDir, FolderTreeFilter } from './FolderTreeFilter'
+import { LayerInstanceSelector } from './LayerInstanceSelector'
 import { ManagedStorageSelector } from './ManagedStorageSelector'
 import { ObsClipSettingsModal, ObsLedToggle } from './ObsSourceSettingsModal'
 import { StarRatingCell } from './StarRatingCell'
 import { useColumnOrder } from '../hooks/useColumnOrder'
 import { useResizableColumns } from '../hooks/useResizableColumns'
 import { useVirtualTable } from '../hooks/useVirtualTable'
+import { startSidebarSectionResize } from '../utils/sidebarResize'
 import type { PanelViewItem } from './TitleBar'
 import type {
   AppSettings,
+  LayerInstance,
   ObsConnectionState,
   ObsQueue,
   ObsStatus,
@@ -71,6 +74,26 @@ interface VideoWorkspaceProps {
   obsConnection: ObsConnectionState
   selectedObsClipSourceId: string
   onSelectObsClipSourceId: (id: string) => void
+  layers?: LayerInstance[]
+  selectedLayerId?: string
+  liveByLayerId?: Record<string, boolean>
+  onSelectLayerId?: (layerId: string) => void
+  onCreateLayer?: (opts?: {
+    name?: string
+    obsSourceId?: string
+    obsSourceName?: string
+  }) => Promise<LayerInstance | null>
+  onUpdateLayer?: (
+    layerId: string,
+    patch: {
+      name?: string
+      obsSourceId?: string
+      obsSourceName?: string
+      stagedPlaylistId?: string | null
+    }
+  ) => Promise<void>
+  onDeleteLayer?: (layerId: string) => Promise<void>
+  onPublishLayer?: (layerId: string) => Promise<void>
 }
 
 const VIDEO_SECTIONS_STORAGE_KEY = 'curationist:video-sections:v2'
@@ -136,8 +159,32 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
   onToggleObsClipMode,
   obsConnection,
   selectedObsClipSourceId,
-  onSelectObsClipSourceId
+  onSelectObsClipSourceId,
+  layers = [],
+  selectedLayerId = 'V01',
+  liveByLayerId = {},
+  onSelectLayerId,
+  onCreateLayer,
+  onUpdateLayer,
+  onDeleteLayer,
+  onPublishLayer
 }) => {
+  const currentLayer = useMemo(
+    () => layers.find((l) => l.id === selectedLayerId) || layers[0] || null,
+    [layers, selectedLayerId]
+  )
+  const activeLayerCode = currentLayer?.code || selectedLayerId || 'V01'
+
+  const stagedLayersByPlaylistId = useMemo(() => {
+    const map = new Map<string, LayerInstance[]>()
+    for (const l of layers) {
+      if (!l.stagedPlaylistId) continue
+      const arr = map.get(l.stagedPlaylistId) || []
+      arr.push(l)
+      map.set(l.stagedPlaylistId, arr)
+    }
+    return map
+  }, [layers])
   const [sections, setSections] = useState<SectionLayoutState[]>(loadInitialVideoSections)
   const [centerTopRatio, setCenterTopRatio] = useState<number>(() => {
     try {
@@ -511,13 +558,34 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
   )
 
   const activeObsPlaylist: VideoPlaylist | null = useMemo(
-    () => state.playlists.find((p) => p.isActive) || state.playlists[0] || null,
-    [state.playlists]
+    () =>
+      (currentLayer?.stagedPlaylistId &&
+        state.playlists.find((p) => p.id === currentLayer.stagedPlaylistId)) ||
+      state.playlists.find((p) => p.isActive) ||
+      state.playlists[0] ||
+      null,
+    [currentLayer?.stagedPlaylistId, state.playlists]
   )
+
+  const stageVideoPlaylistForLayer = async (playlistId: string) => {
+    const plName = state.playlists.find((p) => p.id === playlistId)?.name || 'playlist'
+    if (currentLayer && onUpdateLayer) {
+      await onUpdateLayer(currentLayer.id, { stagedPlaylistId: playlistId })
+      onNotify(`Staged "${plName}" as ACTIVE ${activeLayerCode} video playlist (Modified)`)
+      return
+    }
+    const next = await window.curationist.setActiveVideoPlaylist(playlistId)
+    onStateChange(next)
+    onNotify(`Staged "${plName}" as ACTIVE ${activeLayerCode} video playlist (Modified)`)
+  }
 
   const handlePublishVideos = async () => {
     setBusy(true)
     try {
+      if (currentLayer && onPublishLayer) {
+        await onPublishLayer(currentLayer.id)
+        return
+      }
       const res = await window.curationist.publishVideoPlaylists()
       onStateChange(res.state)
       onNotify(
@@ -1398,6 +1466,7 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
             canMoveDown={canMoveDown}
             onMoveOrder={moveSectionOrder}
             style={style}
+            dataTutorialId="video-libraries-panel"
             actions={
               <>
                 <button
@@ -1598,14 +1667,87 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
             <div className="list-scroll">
               {state.playlists.map((pl) => {
                 const isSelected = pl.id === selectedPlaylistId
+                const isActiveForLayer = activeObsPlaylist?.id === pl.id
                 const isDragTarget = dragOverPlaylistId === `vid-pl-${pl.id}`
+                const stagedHere =
+                  stagedLayersByPlaylistId.get(pl.id) ||
+                  (isActiveForLayer ? [{ id: activeLayerCode, code: activeLayerCode }] : [])
                 return (
                   <div
                     key={pl.id}
-                    className={`list-row ${isSelected ? 'selected' : ''} ${
-                      isDragTarget ? 'drag-target-playlist' : ''
-                    }`}
+                    className={`list-row ${isActiveForLayer ? 'playlist-active-obs' : ''} ${
+                      isSelected ? 'playlist-selected-source' : ''
+                    } ${isDragTarget ? 'drag-target-playlist' : ''}`}
                     draggable
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setSelectedPlaylistId(pl.id)
+                      setContextMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        entries: [
+                          {
+                            id: 'vid-pl-promote',
+                            label: isActiveForLayer
+                              ? `Active ${activeLayerCode} Staging Playlist`
+                              : `Promote to ${activeLayerCode} Staging`,
+                            icon: <UploadCloud size={13} />,
+                            disabled: isActiveForLayer,
+                            onClick: () => void stageVideoPlaylistForLayer(pl.id)
+                          },
+                          {
+                            id: 'vid-pl-play',
+                            label: `Play Video Playlist "${pl.name}"`,
+                            icon: <Play size={13} />,
+                            disabled: pl.itemCount === 0,
+                            onClick: () => {
+                              const targets = (pl.items || []).map((it) => ({
+                                id: it.clipId || it.id,
+                                title: it.title,
+                                filePath: it.value
+                              }))
+                              handleQueueClips(targets, 'play_now')
+                            }
+                          },
+                          { type: 'separator', id: 'sep-vpl-1' },
+                          {
+                            id: 'vid-pl-rename',
+                            label: 'Rename Playlist...',
+                            icon: <Edit3 size={13} />,
+                            onClick: () =>
+                              openPrompt('Rename Video Playlist', pl.name, async (val) => {
+                                const next = await window.curationist.renameVideoPlaylist(
+                                  pl.id,
+                                  val
+                                )
+                                onStateChange(next)
+                              })
+                          },
+                          {
+                            id: 'vid-pl-dup',
+                            label: 'Duplicate Playlist',
+                            icon: <Copy size={13} />,
+                            onClick: async () => {
+                              const res = await window.curationist.duplicateVideoPlaylist(pl.id)
+                              onStateChange(res.state)
+                              setSelectedPlaylistId(res.newId)
+                            }
+                          },
+                          { type: 'separator', id: 'sep-vpl-2' },
+                          {
+                            id: 'vid-pl-del',
+                            label: `Delete Playlist "${pl.name}"`,
+                            icon: <Trash2 size={13} />,
+                            danger: true,
+                            onClick: async () => {
+                              const next = await window.curationist.deleteVideoPlaylist(pl.id)
+                              onStateChange(next)
+                            }
+                          }
+                        ]
+                      })
+                    }}
                     onDragStart={(e) => {
                       e.dataTransfer.setData(
                         'application/x-curationist-video-playlist-id',
@@ -1665,7 +1807,16 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
                       <span className="list-row-title">{pl.name}</span>
                     </div>
                     <div className="list-row-meta">
-                      {pl.isActive && <span className="badge synced">Active OBS</span>}
+                      {stagedHere.map((l) => (
+                        <span
+                          key={l.id}
+                          className="badge synced"
+                          style={{ opacity: l.code === activeLayerCode ? 1 : 0.72 }}
+                          title={`Staged as active playlist for layer ${l.code}`}
+                        >
+                          ACTIVE {l.code}
+                        </span>
+                      ))}
                       <span>{pl.itemCount}</span>
                       <button
                         className="icon-btn accent"
@@ -1683,15 +1834,13 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
                       >
                         <Play size={11} />
                       </button>
-                      {!pl.isActive && (
+                      {!isActiveForLayer && (
                         <button
                           className="icon-btn accent"
-                          title="Stage as Active OBS Video Playlist"
+                          title={`Promote to ${activeLayerCode} Staging`}
                           onClick={async (e) => {
                             e.stopPropagation()
-                            const next = await window.curationist.setActiveVideoPlaylist(pl.id)
-                            onStateChange(next)
-                            onNotify(`Staged "${pl.name}" as active OBS Video playlist (Modified)`)
+                            await stageVideoPlaylistForLayer(pl.id)
                           }}
                         >
                           <ArrowRight size={12} />
@@ -1720,6 +1869,7 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
             canMoveDown={canMoveDown}
             onMoveOrder={moveSectionOrder}
             style={style}
+            dataTutorialId="video-preview-panel"
           >
             <div
               className={`projectm-preview-container ${isFullscreen ? 'fullscreen' : ''}`}
@@ -1901,6 +2051,14 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
                       active={obsClipMode}
                       connected={obsConnection.connected}
                       kind="clip"
+                      layerCode={activeLayerCode}
+                      layers={layers}
+                      selectedLayerId={selectedLayerId}
+                      liveByLayerId={liveByLayerId}
+                      onSelectLayerId={onSelectLayerId}
+                      onCreateLayer={() => {
+                        void onCreateLayer?.()
+                      }}
                       onToggle={onToggleObsClipMode}
                       onOpenSettings={() => setShowObsClipSettings(true)}
                     />
@@ -1937,7 +2095,7 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
                       onClick={() => setMuted((m) => !m)}
                       title={
                         obsClipMode
-                          ? 'Preview audio muted while OB Remote is active'
+                          ? 'Preview audio muted while LIVE Mode is active'
                           : muted
                             ? 'Unmute Preview'
                             : 'Mute Preview'
@@ -1987,10 +2145,10 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
           <DockableSection
             key={sec.id}
             id={sec.id}
-            title="Active OBS Video Playlist"
+            title={`Active ${activeLayerCode} Video Playlist`}
             count={activeObsPlaylist?.itemCount || 0}
-            badgeText={state.isModified ? 'MODIFIED' : 'SYNCED'}
-            badgeVariant={state.isModified ? 'modified' : 'synced'}
+            badgeText={(currentLayer ? currentLayer.isModified : state.isModified) ? 'MODIFIED' : 'SYNCED'}
+            badgeVariant={(currentLayer ? currentLayer.isModified : state.isModified) ? 'modified' : 'synced'}
             side={sec.side}
             collapsed={sec.collapsed}
             onToggleCollapse={toggleCollapse}
@@ -2000,6 +2158,7 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
             canMoveDown={canMoveDown}
             onMoveOrder={moveSectionOrder}
             style={style}
+            dataTutorialId="video-active-obs-panel"
             actions={
               <button
                 className="icon-btn"
@@ -2210,10 +2369,14 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
     [sections]
   )
 
-  const startResize = (side: SidebarSide, e: React.MouseEvent) => {
+  const startResize = (side: SidebarSide, e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault()
+    const handleEl = e.currentTarget
     const startX = e.clientX
     const initialWidth = side === 'left' ? leftWidth : rightWidth
+    handleEl.classList.add('dragging')
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
     const onMove = (ev: MouseEvent) => {
       const delta = ev.clientX - startX
       if (side === 'left') {
@@ -2223,6 +2386,9 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
       }
     }
     const onUp = () => {
+      handleEl.classList.remove('dragging')
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
@@ -2230,12 +2396,17 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
     window.addEventListener('mouseup', onUp)
   }
 
-  const startCenterVerticalResize = (e: React.MouseEvent) => {
+  const startCenterVerticalResize = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault()
     const container = centerSplitContainerRef.current
     if (!container) return
     const rect = container.getBoundingClientRect()
     if (rect.height <= 0) return
+
+    const handleEl = e.currentTarget
+    handleEl.classList.add('dragging')
+    document.body.style.cursor = 'row-resize'
+    document.body.style.userSelect = 'none'
 
     const onMove = (ev: MouseEvent) => {
       const r = container.getBoundingClientRect()
@@ -2243,6 +2414,9 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
       updateCenterTopRatio((ev.clientY - r.top) / r.height)
     }
     const onUp = () => {
+      handleEl.classList.remove('dragging')
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
@@ -2250,21 +2424,75 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
     window.addEventListener('mouseup', onUp)
   }
 
+  const startSideVerticalResize = (
+    secA: SectionLayoutState,
+    secB: SectionLayoutState,
+    containerRef: React.RefObject<HTMLDivElement | null>,
+    e: React.MouseEvent<HTMLDivElement>
+  ) => {
+    startSidebarSectionResize({
+      secA,
+      secB,
+      container: containerRef.current,
+      event: e,
+      updateSections,
+      minSectionPx: 60
+    })
+  }
+
+  const renderSidebarSections = (
+    sideList: SectionLayoutState[],
+    containerRef: React.RefObject<HTMLDivElement | null>
+  ) => {
+    if (sideList.length === 0) return null
+
+    const elements: React.ReactNode[] = []
+    let prevExpandedSec: SectionLayoutState | null = null
+
+    for (let i = 0; i < sideList.length; i++) {
+      const sec = sideList[i]
+      const isExpanded = !sec.collapsed
+
+      if (isExpanded && prevExpandedSec) {
+        const first = prevExpandedSec
+        const second = sec
+        elements.push(
+          <div
+            key={`splitter-${first.id}-${second.id}`}
+            className="splitter-handle-horizontal"
+            onMouseDown={(e) => startSideVerticalResize(first, second, containerRef, e)}
+            onDoubleClick={() => {
+              updateSections((prev) =>
+                prev.map((s) =>
+                  s.id === first.id || s.id === second.id ? { ...s, size: 1 } : s
+                )
+              )
+            }}
+            title="Drag to resize vertically (double-click to reset equal size)"
+          />
+        )
+      }
+
+      const style: React.CSSProperties = isExpanded
+        ? { flex: `${sec.size || 1} 1 0%`, minHeight: 60, display: 'flex', flexDirection: 'column' }
+        : { flex: '0 0 auto' }
+
+      elements.push(renderSection(sec, i, sideList.length, style))
+
+      if (isExpanded) {
+        prevExpandedSec = sec
+      }
+    }
+
+    return elements
+  }
+
   return (
     <div className="workspace-columns">
       {leftSections.length > 0 && (
         <>
           <div className="sidebar-pane left" ref={leftSidebarRef} style={{ width: leftWidth }}>
-            {leftSections.map((sec, idx) =>
-              renderSection(
-                sec,
-                idx,
-                leftSections.length,
-                !sec.collapsed
-                  ? { flex: `${sec.size || 1} 1 0%`, minHeight: 80, display: 'flex', flexDirection: 'column' }
-                  : { flex: '0 0 auto' }
-              )
-            )}
+            {renderSidebarSections(leftSections, leftSidebarRef)}
           </div>
           <div className="splitter-handle" onMouseDown={(e) => startResize('left', e)} />
         </>
@@ -2274,6 +2502,25 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
       <div className="center-editor-pane">
         <div className="editor-tabbar">
           <div className="editor-tabs">
+            {onSelectLayerId && onCreateLayer && onUpdateLayer && onDeleteLayer && onPublishLayer && (
+              <LayerInstanceSelector
+                layerType="video"
+                layers={layers}
+                selectedLayerId={selectedLayerId}
+                obsConnection={obsConnection}
+                liveByLayerId={liveByLayerId}
+                playlists={state.playlists.map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  itemCount: p.itemCount
+                }))}
+                onSelectLayerId={onSelectLayerId}
+                onCreateLayer={onCreateLayer}
+                onUpdateLayer={onUpdateLayer}
+                onDeleteLayer={onDeleteLayer}
+                onPublishLayer={onPublishLayer}
+              />
+            )}
             <div
               className={`editor-tab ${centerTab === 'split' ? 'active' : ''}`}
               onClick={() => setCenterTab('split')}
@@ -2323,7 +2570,7 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
                 overflow: 'hidden'
               }}
             >
-              <div className="editor-toolbar">
+              <div className="editor-toolbar" data-tutorial-id="video-table-toolbar">
                 <div className="editor-toolbar-group" style={{ flex: 1, maxWidth: 460 }}>
                   <input
                     className="vscode-input"
@@ -2658,23 +2905,15 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
                 </div>
 
                 <div className="playlist-toolbar-center">
-                  {selectedPlaylist?.isActive ? (
-                    <span className="badge synced">Staged for Active OBS Video</span>
+                  {selectedPlaylist && activeObsPlaylist?.id === selectedPlaylist.id ? (
+                    <span className="badge synced">ACTIVE {activeLayerCode}</span>
                   ) : (
                     selectedPlaylist && (
                       <button
                         className="vscode-btn"
-                        onClick={async () => {
-                          const next = await window.curationist.setActiveVideoPlaylist(
-                            selectedPlaylist.id
-                          )
-                          onStateChange(next)
-                          onNotify(
-                            `Staged "${selectedPlaylist.name}" for OBS Curationist Video (Modified)`
-                          )
-                        }}
+                        onClick={() => void stageVideoPlaylistForLayer(selectedPlaylist.id)}
                       >
-                        <ArrowRight size={11} /> Stage for OBS Video
+                        <ArrowRight size={11} /> Stage for {activeLayerCode}
                       </button>
                     )
                   )}
@@ -2719,6 +2958,14 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
                         active={obsClipMode}
                         connected={obsConnection.connected}
                         kind="clip"
+                        layerCode={activeLayerCode}
+                        layers={layers}
+                        selectedLayerId={selectedLayerId}
+                        liveByLayerId={liveByLayerId}
+                        onSelectLayerId={onSelectLayerId}
+                        onCreateLayer={() => {
+                          void onCreateLayer?.()
+                        }}
                         onToggle={onToggleObsClipMode}
                         onOpenSettings={() => setShowObsClipSettings(true)}
                       />
@@ -3046,16 +3293,7 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
         <>
           <div className="splitter-handle" onMouseDown={(e) => startResize('right', e)} />
           <div className="sidebar-pane right" ref={rightSidebarRef} style={{ width: rightWidth }}>
-            {rightSections.map((sec, idx) =>
-              renderSection(
-                sec,
-                idx,
-                rightSections.length,
-                !sec.collapsed
-                  ? { flex: `${sec.size || 1} 1 0%`, minHeight: 80, display: 'flex', flexDirection: 'column' }
-                  : { flex: '0 0 auto' }
-              )
-            )}
+            {renderSidebarSections(rightSections, rightSidebarRef)}
           </div>
         </>
       )}
@@ -3070,7 +3308,18 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
       )}
 
       {deleteDiskConfirm && (
-        <div className="modal-backdrop" onClick={() => setDeleteDiskConfirm(null)}>
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && e.currentTarget.dataset.backdropDown === '1') {
+              setDeleteDiskConfirm(null)
+            }
+            e.currentTarget.dataset.backdropDown = '0'
+          }}
+        >
           <div
             className="modal-window"
             style={{ width: 430 }}
@@ -3109,7 +3358,18 @@ export const VideoWorkspace: React.FC<VideoWorkspaceProps> = ({
       )}
 
       {promptModal && (
-        <div className="modal-backdrop" onClick={() => setPromptModal(null)}>
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && e.currentTarget.dataset.backdropDown === '1') {
+              setPromptModal(null)
+            }
+            e.currentTarget.dataset.backdropDown = '0'
+          }}
+        >
           <form
             className="modal-window"
             style={{ width: 400 }}

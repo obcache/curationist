@@ -1,10 +1,15 @@
 {
-  "product": "milkyWay OBS Plugin",
+  "product": "Curationist OBS Plugin",
   "schemaVersion": 1,
-  "version": "1.2.4",
+  "version": "1.5.2",
   "minimumObs": "33.0",
   "testHooks": false,
   "files": [
+    {
+      "path": "curationist.dll",
+      "sha256": "f9faa42d194a248058a364bf2aeaba2c3f96b788d588c94847e81ae231297cc9",
+      "size": 467968
+    },
     {
       "path": "data/effects/artwork.effect",
       "sha256": "a8db1c05456fce777824f94f5459b603168b8ee512ecfbca894c5a534a2e7ced",
@@ -12,18 +17,8 @@
     },
     {
       "path": "data/manifest.json",
-      "sha256": "8ff3c999050c7c529ab2b76d129e59f9ca4066997a8bf9815b6b347ff2cad839",
-      "size": 243
-    },
-    {
-      "path": "licenses/NOTICE.txt",
-      "sha256": "8049587db0c1859ed1dfcd5522c18307723688d5d9d0d3dd0449bb4147dc4b99",
-      "size": 565
-    },
-    {
-      "path": "licenses/OBS-FFmpeg-GPL-2.0.txt",
-      "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
-      "size": 18092
+      "sha256": "213c04576869f8b534adbd96b3e7e666a8b4f852c0851bb7bc83a46ed94f307c",
+      "size": 225
     },
     {
       "path": "licenses/engine-dependencies/Apache-2.0.txt",
@@ -34,16 +29,6 @@
       "path": "licenses/engine-dependencies/CC0-1.0.txt",
       "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
       "size": 7048
-    },
-    {
-      "path": "licenses/engine-dependencies/PowerVR-MIT.txt",
-      "sha256": "b1aea79afab593649ede742eccbb7feb74d216d52d120b99c4d349133871ba9f",
-      "size": 1093
-    },
-    {
-      "path": "licenses/engine-dependencies/SOIL2-MIT-0.txt",
-      "sha256": "a716b99af40ea87eb912a31f97edd481fa05c6c8737657e6d59259b6507ea0e4",
-      "size": 915
     },
     {
       "path": "licenses/engine-dependencies/glad-2.0.8.txt",
@@ -61,9 +46,19 @@
       "size": 9366
     },
     {
+      "path": "licenses/engine-dependencies/PowerVR-MIT.txt",
+      "sha256": "b1aea79afab593649ede742eccbb7feb74d216d52d120b99c4d349133871ba9f",
+      "size": 1093
+    },
+    {
       "path": "licenses/engine-dependencies/provenance.json",
       "sha256": "f9279508bb774a86c461520b1b49f18fcd390b572400428c02a727f5a5169bbc",
       "size": 1188
+    },
+    {
+      "path": "licenses/engine-dependencies/SOIL2-MIT-0.txt",
+      "sha256": "a716b99af40ea87eb912a31f97edd481fa05c6c8737657e6d59259b6507ea0e4",
+      "size": 915
     },
     {
       "path": "licenses/hlslparser-MIT.txt",
@@ -71,14 +66,19 @@
       "size": 1125
     },
     {
+      "path": "licenses/NOTICE.txt",
+      "sha256": "8049587db0c1859ed1dfcd5522c18307723688d5d9d0d3dd0449bb4147dc4b99",
+      "size": 565
+    },
+    {
+      "path": "licenses/OBS-FFmpeg-GPL-2.0.txt",
+      "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+      "size": 18092
+    },
+    {
       "path": "licenses/projectM-COPYING.txt",
       "sha256": "bf67ded9917efe55a415e5b02c6fd45f419770ebfc1da592a5d920f904cd8017",
       "size": 891
-    },
-    {
-      "path": "licenses/projectM-LGPL-2.1.txt",
-      "sha256": "0fecfb1582cb164c14e948a4f28447689b3fbf2866d03c09a353c9c5fc93610d",
-      "size": 24841
     },
     {
       "path": "licenses/projectm-eval-MIT.txt",
@@ -86,14 +86,14 @@
       "size": 1142
     },
     {
+      "path": "licenses/projectM-LGPL-2.1.txt",
+      "sha256": "0fecfb1582cb164c14e948a4f28447689b3fbf2866d03c09a353c9c5fc93610d",
+      "size": 24841
+    },
+    {
       "path": "milkyway-projectm.dll",
       "sha256": "2b0d7ae96323f33bed9291e81fbbf3983ffdbd6ed9868f0d1d887c74d05e525e",
       "size": 1181184
-    },
-    {
-      "path": "milkyway.dll",
-      "sha256": "62d38ffe2cecf11ffaa84c265fe4676781af54a6b39f62ad2b20d3839a0c8473",
-      "size": 460288
     }
   ]
 }

@@ -2,6 +2,68 @@ export type WorkspaceMode = 'music' | 'video' | 'presets'
 
 export type ObsSourceKind = 'audio' | 'clip' | 'video'
 
+// Extensible compositing layer types.
+// Roadmap: 'text' (T01.. full interactive text source) and 'capture' (C01.. screen & application capture)
+// will plug directly into this registry and layer_instances table.
+export type LayerType = 'audio' | 'video' | 'preset'
+
+export interface LayerTypeDescriptor {
+  type: LayerType
+  prefix: string // 'A' | 'V' | 'P' (future: 'T', 'C')
+  label: string
+  obsKind: ObsSourceKind
+  accentColor: string
+}
+
+export const LAYER_TYPE_REGISTRY: Record<LayerType, LayerTypeDescriptor> = {
+  audio: {
+    type: 'audio',
+    prefix: 'A',
+    label: 'Audio',
+    obsKind: 'audio',
+    accentColor: '#38bdf8'
+  },
+  video: {
+    type: 'video',
+    prefix: 'V',
+    label: 'Video',
+    obsKind: 'clip',
+    accentColor: '#00cc00'
+  },
+  preset: {
+    type: 'preset',
+    prefix: 'P',
+    label: 'Visualizer',
+    obsKind: 'video',
+    accentColor: '#a855f7'
+  }
+}
+
+export interface LayerInstance {
+  id: string // e.g. 'A01', 'A02', 'V01', 'V02', 'P01', 'P02'
+  layerType: LayerType
+  code: string // 'A01', 'V01', 'P01', etc.
+  name: string // Optional friendly alias (e.g. 'BG Video', 'Main Audio')
+  obsSourceId: string // Bound OBS source UUID ('' if unbound/local)
+  obsSourceName: string // Last known OBS source display name
+  stagedPlaylistId: string | null // Playlist staged for explicit publish to this layer
+  isModified: boolean
+  lastPublishedAt: string | null
+  orderIndex: number
+  createdAt: string
+}
+
+export interface LayerPublishResult {
+  layer: LayerInstance
+  layers: LayerInstance[]
+  publishedSources: number
+  itemCount: number
+  playlistName: string
+  message: string
+}
+
+export type ObsMasterTransportMode = 'play_all' | 'fade_in_all' | 'fade_out_all'
+
 export type ObsQueuePublishMode = 'play_now' | 'play_next' | 'append' | 'replace'
 
 export type SidebarSide = 'left' | 'right'
@@ -50,6 +112,44 @@ export interface AppSettings {
   obsPersistentConnect?: boolean
   showSetupWizardOnStartup?: boolean
   setupWizardCompleted?: boolean
+  // Local preview playback settings (and master override to mirror connected OBS drivers)
+  useObsDriverSettingsForLocalPreview?: boolean
+  localAudioCrossfadeSec?: number
+  localAudioLoop?: boolean
+  localAudioShuffle?: boolean
+  localVideoCrossfadeSec?: number
+  localVideoLoop?: boolean
+  localVideoShuffle?: boolean
+  localVideoAdvanceOnSongChange?: boolean
+  localPresetAutoAdvance?: boolean
+  localPresetIntervalSec?: number
+  localPresetTransitionMs?: number
+  localPresetLoop?: boolean
+  localPresetShuffle?: boolean
+  localPresetAdvanceOnSongChange?: boolean
+}
+
+export interface EffectiveLocalPlaybackConfig {
+  source: 'local' | 'obs'
+  audio: {
+    crossfadeSec: number
+    loop: boolean
+    shuffle: boolean
+  }
+  video: {
+    crossfadeSec: number
+    loop: boolean
+    shuffle: boolean
+    advanceOnSongChange: boolean
+  }
+  preset: {
+    autoAdvance: boolean
+    intervalSec: number
+    transitionMs: number
+    loop: boolean
+    shuffle: boolean
+    advanceOnSongChange: boolean
+  }
 }
 
 export interface ObsCapabilities {

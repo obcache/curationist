@@ -95,6 +95,22 @@ export const DetachablePortal: React.FC<DetachablePortalProps> = ({
     setContainer(rootEl)
     onWindowReadyRef.current?.(popout)
 
+    // Ensure native OS window frame + titlebar chrome doesn't steal from or inflate inner content height
+    const fitToContentSize = () => {
+      if (popout.closed) return
+      try {
+        if (popout.innerWidth <= 50 || popout.innerHeight <= 30) return
+        const rawChromeW = popout.outerWidth - popout.innerWidth
+        const rawChromeH = popout.outerHeight - popout.innerHeight
+        const chromeW = rawChromeW >= 0 && rawChromeW <= 60 ? rawChromeW : 16
+        const chromeH = rawChromeH >= 0 && rawChromeH <= 80 ? rawChromeH : 39
+        popout.resizeTo(Math.round(width + chromeW), Math.round(height + chromeH))
+      } catch {
+        // ignore
+      }
+    }
+    const fitTimer = window.setTimeout(fitToContentSize, 45)
+
     let closedNotified = false
     const handleUnload = () => {
       if (closedNotified) return
@@ -114,6 +130,7 @@ export const DetachablePortal: React.FC<DetachablePortalProps> = ({
     }, 350)
 
     return () => {
+      window.clearTimeout(fitTimer)
       window.clearInterval(closedCheck)
       popout.removeEventListener('beforeunload', handleUnload)
       onWindowReadyRef.current?.(null)
@@ -127,6 +144,22 @@ export const DetachablePortal: React.FC<DetachablePortalProps> = ({
       winRef.current = null
     }
   }, [name])
+
+  useEffect(() => {
+    const popout = winRef.current
+    if (!popout || popout.closed) return
+    try {
+      const rawChromeW =
+        popout.innerWidth > 50 ? popout.outerWidth - popout.innerWidth : 16
+      const rawChromeH =
+        popout.innerHeight > 30 ? popout.outerHeight - popout.innerHeight : 39
+      const chromeW = rawChromeW >= 0 && rawChromeW <= 60 ? rawChromeW : 16
+      const chromeH = rawChromeH >= 0 && rawChromeH <= 80 ? rawChromeH : 39
+      popout.resizeTo(Math.round(width + chromeW), Math.round(height + chromeH))
+    } catch {
+      // ignore
+    }
+  }, [width, height])
 
   useEffect(() => {
     if (winRef.current && !winRef.current.closed) {

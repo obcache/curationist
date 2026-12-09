@@ -5,12 +5,21 @@ import path from 'node:path'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import {
+  createLayerInstance,
+  deleteLayerInstance,
+  getLayerInstanceById,
+  getLayerInstances,
   getMusicWorkspaceState,
   getPresetWorkspaceState,
   getSettings,
   getTrackCoverArt,
   getVideoWorkspaceState,
   initDatabase,
+  markLayerPublished,
+  markLayersUsingPlaylistModified,
+  syncLayerObsSourceNames,
+  syncPrimaryLayerStagedPlaylist,
+  updateLayerInstance,
   updateSettings
 } from './db'
 import {
@@ -255,17 +264,24 @@ function createWindow() {
 
   const detachedPopouts = new Set<BrowserWindow>()
 
-  mainWindow.webContents.setWindowOpenHandler(({ frameName }) => {
+  mainWindow.webContents.setWindowOpenHandler(({ frameName, features }) => {
     if (frameName && frameName.startsWith('curationist-popout:')) {
+      const wMatch = /\bwidth=(\d+)/i.exec(features || '')
+      const hMatch = /\bheight=(\d+)/i.exec(features || '')
+      const reqWidth = wMatch ? Math.max(320, Number.parseInt(wMatch[1], 10)) : undefined
+      const reqHeight = hMatch ? Math.max(76, Number.parseInt(hMatch[1], 10)) : undefined
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
           frame: true,
           autoHideMenuBar: true,
+          useContentSize: true,
+          ...(reqWidth ? { width: reqWidth } : {}),
+          ...(reqHeight ? { height: reqHeight } : {}),
           backgroundColor: '#111216',
           icon: resolveAppIconPath(),
           minWidth: 320,
-          minHeight: 200,
+          minHeight: 76,
           resizable: true,
           maximizable: true,
           fullscreenable: true,
@@ -355,7 +371,187 @@ function createWindow() {
   }
 }
 
+async function runGuideScreenshotCapture(win: BrowserWindow) {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  const docsGuideDir = path.resolve(__dirname, '../docs/screenshots/guide')
+  const assetsGuideDir = path.resolve(__dirname, '../src/assets/guide')
+  fs.mkdirSync(docsGuideDir, { recursive: true })
+  fs.mkdirSync(assetsGuideDir, { recursive: true })
+
+  const savePngBoth = (filename: string, img: Electron.NativeImage) => {
+    const buf = img.toPNG()
+    fs.writeFileSync(path.join(docsGuideDir, filename), buf)
+    fs.writeFileSync(path.join(assetsGuideDir, filename), buf)
+  }
+
+  const captureSelector = async (filename: string, selector: string, pad = 6) => {
+    const rect = await win.webContents.executeJavaScript(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return null;
+      const x = Math.max(0, Math.floor(r.left - ${pad}));
+      const y = Math.max(0, Math.floor(r.top - ${pad}));
+      const right = Math.min(window.innerWidth, Math.ceil(r.right + ${pad}));
+      const bottom = Math.min(window.innerHeight, Math.ceil(r.bottom + ${pad}));
+      return { x, y, width: Math.max(1, right - x), height: Math.max(1, bottom - y) };
+    })()`)
+    if (!rect) {
+      console.warn(`[capture] Selector not found or zero-sized: ${selector} -> ${filename}`)
+      return
+    }
+    const img = await win.webContents.capturePage(rect)
+    savePngBoth(filename, img)
+    console.log(`[capture] Saved ${filename} (${rect.width}x${rect.height})`)
+  }
+
+  // Wait for app UI hydration
+  for (let i = 0; i < 60; i++) {
+    const ready = await win.webContents.executeJavaScript(
+      `Boolean(document.querySelector('.ucs-master-module'))`
+    )
+    if (ready) break
+    await sleep(250)
+  }
+  await sleep(700)
+
+  // 1. Setup Wizard (open via File menu if closed)
+  const wizardOpen = await win.webContents.executeJavaScript(
+    `Boolean(document.querySelector('[data-tutorial-id="setup-wizard-modal"]'))`
+  )
+  if (!wizardOpen) {
+    await win.webContents.executeJavaScript(`(() => {
+      const fileBtn = document.querySelector('[data-tutorial-id="titlebar-file-menu"]');
+      if (fileBtn) fileBtn.click();
+    })()`)
+    await sleep(120)
+    await win.webContents.executeJavaScript(`(() => {
+      const items = Array.from(document.querySelectorAll('.menu-dropdown-item'));
+      const wiz = items.find((el) => el.textContent && el.textContent.includes('OBS Setup'));
+      if (wiz) wiz.click();
+    })()`)
+    await sleep(300)
+  }
+  await captureSelector('setup-wizard.png', '[data-tutorial-id="setup-wizard-modal"]', 8)
+  await win.webContents.executeJavaScript(`(() => {
+    const closeBtn = document.querySelector('[data-tutorial-id="setup-wizard-modal"] .modal-header .icon-btn');
+    if (closeBtn) closeBtn.click();
+  })()`)
+  await sleep(300)
+
+  // 2. Audio workspace: select a populated track row so ID3 inspector is populated
+  await win.webContents.executeJavaScript(`(() => {
+    const rows = Array.from(document.querySelectorAll('table tbody tr[draggable="true"]'));
+    const richRow = rows.find((r) => r.textContent && r.textContent.includes('echoteric')) || rows[0];
+    if (richRow) richRow.click();
+  })()`)
+  await sleep(600)
+
+  // Full studio overview
+  const fullImg = await win.webContents.capturePage()
+  savePngBoth('studio-overview.png', fullImg)
+  console.log('[capture] Saved studio-overview.png')
+
+  // Cropped shell & UCS controls
+  await captureSelector('titlebar-menus.png', '.titlebar', 0)
+  await captureSelector('activity-bar.png', '.activitybar', 0)
+  await captureSelector('ucs-full.png', '.audio-player-bar.universal-control-surface', 0)
+  await captureSelector('ucs-master-module.png', '.ucs-module-slot.mod-master', 4)
+  await captureSelector('ucs-audio-shuttle.png', '.ucs-module-slot.mod-audio', 4)
+  await captureSelector('ucs-amber-lcd.png', '.ucs-module-slot.mod-summary', 4)
+  await captureSelector('ucs-video-module.png', '.ucs-module-slot.mod-video', 4)
+  await captureSelector('ucs-preset-module.png', '.ucs-module-slot.mod-preset', 4)
+  await captureSelector('music-workspace.png', '.workbench', 0)
+  await captureSelector('music-id3-inspector.png', '[data-tutorial-id="music-id3-inspector"]', 4)
+  await captureSelector('status-bar.png', '.statusbar', 0)
+
+  // 3. Interactive Hover Tutorial Bar directly above UCS
+  await win.webContents.executeJavaScript(`(() => {
+    const btn = document.querySelector('[data-tutorial-id="ucs-master-tutorial"]');
+    if (btn) btn.click();
+  })()`)
+  await sleep(150)
+  await win.webContents.executeJavaScript(`(() => {
+    window.__curationistTutorialDebug?.showEntry('ucs-master-fade-out');
+  })()`)
+  await sleep(350)
+  const tutRect = await win.webContents.executeJavaScript(`(() => {
+    const tut = document.querySelector('.tutorial-bar-row');
+    const ucs = document.querySelector('.audio-player-bar.universal-control-surface');
+    if (!tut || !ucs) return null;
+    const tr = tut.getBoundingClientRect();
+    const ur = ucs.getBoundingClientRect();
+    if (tr.height < 10) return null;
+    return {
+      x: 0,
+      y: Math.max(0, Math.floor(tr.top - 4)),
+      width: window.innerWidth,
+      height: Math.min(window.innerHeight - Math.floor(tr.top - 4), Math.ceil(ur.bottom - tr.top + 6))
+    };
+  })()`)
+  if (tutRect) {
+    const img = await win.webContents.capturePage(tutRect)
+    savePngBoth('tutorial-bar.png', img)
+    console.log(`[capture] Saved tutorial-bar.png (${tutRect.width}x${tutRect.height})`)
+  }
+  await win.webContents.executeJavaScript(`(() => {
+    const closeBtn = document.querySelector('.tutorial-bar-close-btn');
+    if (closeBtn) closeBtn.click();
+  })()`)
+  await sleep(250)
+
+  // 4. Video Workspace
+  await win.webContents.executeJavaScript(`(() => {
+    const btn = document.querySelector('[data-tutorial-id="activity-video"]');
+    if (btn) btn.click();
+  })()`)
+  await sleep(500)
+  await captureSelector('video-workspace.png', '.workbench', 0)
+
+  // 5. Visualizer Workspace
+  await win.webContents.executeJavaScript(`(() => {
+    const btn = document.querySelector('[data-tutorial-id="activity-presets"]');
+    if (btn) btn.click();
+  })()`)
+  await sleep(900)
+  await win.webContents.executeJavaScript(`(() => {
+    const row = document.querySelector('table tbody tr[draggable="true"]');
+    if (row) row.click();
+  })()`)
+  await sleep(600)
+  await captureSelector('preset-workspace.png', '.workbench', 0)
+
+  // 6. Output Log Drawer
+  await win.webContents.executeJavaScript(`(() => {
+    const logBtn = document.querySelector('.statusbar-btn[title*="Output"]');
+    if (logBtn) logBtn.click();
+  })()`)
+  await sleep(300)
+  await captureSelector('output-log.png', '[data-tutorial-id="output-log-panel"]', 4)
+  await win.webContents.executeJavaScript(`(() => {
+    const closeBtn = document.querySelector('[data-tutorial-id="output-log-panel"] .output-log-header-actions .icon-btn[title*="Hide"]');
+    if (closeBtn) closeBtn.click();
+  })()`)
+  await sleep(200)
+
+  // 7. Preferences Modal
+  await win.webContents.executeJavaScript(`(() => {
+    const btn = document.querySelector('[data-tutorial-id="activity-preferences"]');
+    if (btn) btn.click();
+  })()`)
+  await sleep(350)
+  await captureSelector('preferences-modal.png', '[data-tutorial-id="preferences-modal"]', 8)
+  await win.webContents.executeJavaScript(`(() => {
+    const closeBtn = document.querySelector('[data-tutorial-id="preferences-modal"] .modal-header .icon-btn');
+    if (closeBtn) closeBtn.click();
+  })()`)
+  await sleep(200)
+}
+
 app.whenReady().then(async () => {
+  if (process.env.CURATIONIST_CAPTURE_GUIDE === '1' && process.env.CURATIONIST_CAPTURE_USER_DATA) {
+    app.setPath('userData', process.env.CURATIONIST_CAPTURE_USER_DATA)
+  }
   // Register audio streaming protocol with byte-range support & track cover art serving
   protocol.handle('curationist-media', (request) => {
     try {
@@ -467,6 +663,19 @@ app.whenReady().then(async () => {
   createWindow()
   startProjectMHost().catch(() => {})
   obsService.getPluginStatus().catch(() => {})
+
+  if (process.env.CURATIONIST_CAPTURE_GUIDE === '1' && mainWindow) {
+    mainWindow.webContents.once('did-finish-load', () => {
+      void runGuideScreenshotCapture(mainWindow!)
+        .catch((err) => {
+          console.error('[capture] Failed:', err)
+          process.exitCode = 1
+        })
+        .finally(() => {
+          app.quit()
+        })
+    })
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
@@ -699,15 +908,18 @@ function registerIpcHandlers() {
     'music:addTracksToPlaylist',
     (_e, playlistId: string, trackIds: string[], pos?: number) => {
       addTracksToMusicPlaylist(playlistId, trackIds, pos)
+      markLayersUsingPlaylistModified('audio', playlistId)
       return getMusicWorkspaceState()
     }
   )
   ipcMain.handle('music:removeItemsFromPlaylist', (_e, playlistId: string, itemIds: string[]) => {
     removeItemsFromMusicPlaylist(playlistId, itemIds)
+    markLayersUsingPlaylistModified('audio', playlistId)
     return getMusicWorkspaceState()
   })
   ipcMain.handle('music:reorderPlaylistItems', (_e, playlistId: string, orderedIds: string[]) => {
     reorderMusicPlaylistItems(playlistId, orderedIds)
+    markLayersUsingPlaylistModified('audio', playlistId)
     return getMusicWorkspaceState()
   })
   ipcMain.handle('music:updatePlaylistItemInline', (_e, itemId: string, updates) => {
@@ -716,6 +928,9 @@ function registerIpcHandlers() {
   })
   ipcMain.handle('music:setActiveJsonPlaylists', (_e, orderedPlaylistIds: string[]) => {
     setActiveMusicJsonPlaylists(orderedPlaylistIds)
+    if (orderedPlaylistIds[0]) {
+      syncPrimaryLayerStagedPlaylist('audio', orderedPlaylistIds[0])
+    }
     return getMusicWorkspaceState()
   })
   ipcMain.handle('music:publishSavedPlaylists', async () => {
@@ -723,8 +938,10 @@ function registerIpcHandlers() {
     try {
       await obsService.publishAudioQueueToObs()
     } catch {
-      // ignore if milkyWay Audio source not yet configured
+      // ignore if Curationist Audio source not yet configured
     }
+    const primaryAudio = getLayerInstances('audio')[0]
+    if (primaryAudio) markLayerPublished(primaryAudio.id)
     return { ...res, state: getMusicWorkspaceState() }
   })
   ipcMain.handle('music:exportSinglePlaylist', (_e, playlistId: string, targetPath: string) => {
@@ -831,21 +1048,25 @@ function registerIpcHandlers() {
   })
   ipcMain.handle('presets:setActivePlaylist', (_e, id: string) => {
     setActivePresetPlaylist(id)
+    if (id) syncPrimaryLayerStagedPlaylist('preset', id)
     return getPresetWorkspaceState()
   })
   ipcMain.handle(
     'presets:addPresetsToPlaylist',
     (_e, playlistId: string, presetIds: string[], pos?: number) => {
       addPresetsToPresetPlaylist(playlistId, presetIds, pos)
+      markLayersUsingPlaylistModified('preset', playlistId)
       return getPresetWorkspaceState()
     }
   )
   ipcMain.handle('presets:removeItemsFromPlaylist', (_e, playlistId: string, itemIds: string[]) => {
     removeItemsFromPresetPlaylist(playlistId, itemIds)
+    markLayersUsingPlaylistModified('preset', playlistId)
     return getPresetWorkspaceState()
   })
   ipcMain.handle('presets:reorderPlaylistItems', (_e, playlistId: string, orderedIds: string[]) => {
     reorderPresetPlaylistItems(playlistId, orderedIds)
+    markLayersUsingPlaylistModified('preset', playlistId)
     return getPresetWorkspaceState()
   })
   ipcMain.handle('presets:publish', async () => {
@@ -892,6 +1113,9 @@ function registerIpcHandlers() {
   ipcMain.handle('obs:controlSource', (_e, control) =>
     obsService.controlSource(control)
   )
+  ipcMain.handle('obs:masterTransport', (_e, mode, explicitSourceIds) =>
+    obsService.executeMasterTransport(mode, explicitSourceIds)
+  )
   ipcMain.handle(
     'obs:setPlaybackModes',
     (
@@ -900,8 +1124,17 @@ function registerIpcHandlers() {
       loop: boolean,
       shuffle: boolean,
       advanceOnSongChange?: boolean,
-      crossfadeSec?: number
-    ) => obsService.setPlaybackModes(sourceId, loop, shuffle, advanceOnSongChange, crossfadeSec)
+      crossfadeSec?: number,
+      autoAdvance?: boolean
+    ) =>
+      obsService.setPlaybackModes(
+        sourceId,
+        loop,
+        shuffle,
+        advanceOnSongChange,
+        crossfadeSec,
+        autoAdvance
+      )
   )
   ipcMain.handle(
     'obs:setPresetTiming',
@@ -1015,17 +1248,20 @@ function registerIpcHandlers() {
   })
   ipcMain.handle('video:setActivePlaylist', (_e, id: string) => {
     setActiveVideoPlaylist(id)
+    if (id) syncPrimaryLayerStagedPlaylist('video', id)
     return getVideoWorkspaceState()
   })
   ipcMain.handle(
     'video:addClipsToPlaylist',
     (_e, playlistId: string, clipIds: string[], pos?: number) => {
       addClipsToVideoPlaylist(playlistId, clipIds, pos)
+      markLayersUsingPlaylistModified('video', playlistId)
       return getVideoWorkspaceState()
     }
   )
   ipcMain.handle('video:removeItemsFromPlaylist', (_e, playlistId: string, itemIds: string[]) => {
     removeItemsFromVideoPlaylist(playlistId, itemIds)
+    markLayersUsingPlaylistModified('video', playlistId)
     return getVideoWorkspaceState()
   })
   ipcMain.handle(
@@ -1051,6 +1287,184 @@ function registerIpcHandlers() {
     } catch {
       // ignore if Curationist Video source not yet configured
     }
+    const primaryVideo = getLayerInstances('video')[0]
+    if (primaryVideo) markLayerPublished(primaryVideo.id)
     return { ...res, publishedSources, state: getVideoWorkspaceState() }
   })
+
+  // ============================================================================
+  // MULTI-INSTANCE COMPOSITING LAYER REGISTRY IPC
+  // ============================================================================
+  ipcMain.handle('layers:list', (_e, layerType?: 'audio' | 'video' | 'preset') => {
+    const conn = obsService.getConnectionState()
+    if (conn.sources.length > 0) {
+      syncLayerObsSourceNames(conn.sources)
+    }
+    return getLayerInstances(layerType)
+  })
+
+  ipcMain.handle(
+    'layers:create',
+    (
+      _e,
+      layerType: 'audio' | 'video' | 'preset',
+      options?: {
+        name?: string
+        obsSourceId?: string
+        obsSourceName?: string
+        stagedPlaylistId?: string | null
+      }
+    ) => {
+      const res = createLayerInstance(layerType, options)
+      logEvent(
+        'info',
+        'Layers',
+        `Created ${layerType} layer ${res.created.code}${res.created.name ? ` (${res.created.name})` : ''}`
+      )
+      return res
+    }
+  )
+
+  ipcMain.handle(
+    'layers:update',
+    (
+      _e,
+      layerId: string,
+      patch: {
+        name?: string
+        obsSourceId?: string
+        obsSourceName?: string
+        stagedPlaylistId?: string | null
+        isModified?: boolean
+      }
+    ) => {
+      return updateLayerInstance(layerId, patch)
+    }
+  )
+
+  ipcMain.handle('layers:delete', (_e, layerId: string) => {
+    const layers = deleteLayerInstance(layerId)
+    logEvent('info', 'Layers', `Deleted layer ${layerId}`)
+    return layers
+  })
+
+  ipcMain.handle('layers:publish', async (_e, layerId: string) => {
+    const layer = getLayerInstanceById(layerId)
+    if (!layer) {
+      throw new Error(`Layer "${layerId}" not found`)
+    }
+    const isPrimary = layer.orderIndex === 0
+    let publishedSources = 0
+    let itemCount = 0
+    let playlistName = ''
+
+    if (layer.layerType === 'audio') {
+      const mState = getMusicWorkspaceState()
+      const targetPl =
+        mState.playlists.find((p) => p.id === layer.stagedPlaylistId) ||
+        mState.playlists.find((p) => p.inActiveJson) ||
+        mState.playlists[0]
+      playlistName = targetPl?.name || 'Audio Playlist'
+      itemCount = targetPl?.items?.length || 0
+      if (isPrimary) {
+        if (targetPl) setActiveMusicJsonPlaylists([targetPl.id])
+        publishMusicPlaylistsToSavedJson()
+      }
+      if (layer.obsSourceId || isPrimary) {
+        try {
+          const obsRes = await obsService.publishAudioQueueToObs({
+            sourceId: layer.obsSourceId || undefined,
+            playlistId: targetPl?.id
+          })
+          publishedSources = obsRes.publishedSources
+          itemCount = obsRes.itemCount
+        } catch (err: any) {
+          logEvent('warn', 'Layers', `OBS publish for ${layer.code} skipped/failed: ${err?.message || err}`)
+        }
+      }
+    } else if (layer.layerType === 'video') {
+      const vState = getVideoWorkspaceState()
+      const targetPl =
+        vState.playlists.find((p) => p.id === layer.stagedPlaylistId) ||
+        vState.playlists.find((p) => p.isActive) ||
+        vState.playlists[0]
+      playlistName = targetPl?.name || 'Video Playlist'
+      itemCount = targetPl?.items?.length || 0
+      if (isPrimary) {
+        if (targetPl) setActiveVideoPlaylist(targetPl.id)
+        publishVideoPlaylists()
+      }
+      if (layer.obsSourceId || isPrimary) {
+        try {
+          const obsRes = await obsService.publishClipQueueToObs({
+            sourceId: layer.obsSourceId || undefined,
+            playlistId: targetPl?.id
+          })
+          publishedSources = obsRes.publishedSources
+          itemCount = obsRes.itemCount
+        } catch (err: any) {
+          logEvent('warn', 'Layers', `OBS publish for ${layer.code} skipped/failed: ${err?.message || err}`)
+        }
+      }
+    } else {
+      const pState = getPresetWorkspaceState()
+      const targetPl =
+        pState.playlists.find((p) => p.id === layer.stagedPlaylistId) ||
+        pState.playlists.find((p) => p.isActiveDat) ||
+        pState.playlists[0]
+      playlistName = targetPl?.name || 'Preset Playlist'
+      itemCount = targetPl?.items?.length || 0
+      if (isPrimary) {
+        if (targetPl) setActivePresetPlaylist(targetPl.id)
+        publishPresetsToObspiltMilk()
+      }
+      if (layer.obsSourceId || isPrimary) {
+        try {
+          const obsRes = await obsService.publishVideoQueueToObs({
+            sourceId: layer.obsSourceId || undefined,
+            playlistId: targetPl?.id
+          })
+          publishedSources = obsRes.publishedSources
+          itemCount = obsRes.itemCount
+        } catch (err: any) {
+          logEvent('warn', 'Layers', `OBS publish for ${layer.code} skipped/failed: ${err?.message || err}`)
+        }
+      }
+    }
+
+    const layers = markLayerPublished(layer.id)
+    const updatedLayer = layers.find((l) => l.id === layer.id) || layer
+    const targetLabel = updatedLayer.obsSourceName
+      ? `OBS source "${updatedLayer.obsSourceName}"`
+      : `layer ${updatedLayer.code}`
+    const message = `Published ${updatedLayer.code} ("${playlistName}", ${itemCount} item(s)) to ${targetLabel}`
+    logEvent('info', 'Layers', message)
+    return {
+      layer: updatedLayer,
+      layers,
+      publishedSources,
+      itemCount,
+      playlistName,
+      message
+    }
+  })
+
+  ipcMain.handle(
+    'userGuide:saveHtml',
+    async (_e, htmlContent: string, defaultFilename?: string) => {
+      const safeName =
+        defaultFilename || `Curationist-User-Guide-v${app.getVersion()}.html`
+      const result = await dialog.showSaveDialog({
+        title: 'Download Portable Curationist User Guide (HTML)',
+        defaultPath: path.join(app.getPath('documents'), safeName),
+        filters: [{ name: 'Portable HTML Document (*.html)', extensions: ['html', 'htm'] }]
+      })
+      if (result.canceled || !result.filePath) {
+        return { saved: false, filePath: null as string | null }
+      }
+      fs.writeFileSync(result.filePath, htmlContent, 'utf8')
+      logEvent('info', 'Guide', `Exported portable HTML User Guide to ${result.filePath}`)
+      return { saved: true, filePath: result.filePath }
+    }
+  )
 }

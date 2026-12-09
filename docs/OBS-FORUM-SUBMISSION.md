@@ -9,7 +9,7 @@ Ready-to-use copy for submitting **Curationist** to the [OBS Project Resources �
 - **Category:** `OBS Studio Plugins`
 - **Title:** `Curationist — Native Audio, Video & projectM Visualizer Sources + Live Control Studio`
 - **Tag Line (≤ 100 chars):** `Native OBS 33+ audio, video & MilkDrop/projectM visualizer sources with a live desktop control deck.`
-- **Version Number:** `1.2.4`
+- **Version Number:** `1.3.0`
 - **Supported Operating Systems:** `Windows` *(Windows 11 64-bit, Build 22000+)*
 - **Supported OBS Studio Version:** `33.0+`
 - **External Download URL:** `https://github.com/obcache/curationist/releases`
@@ -68,7 +68,7 @@ Installing the bundled plugin (one click from the in-app Setup Wizard into [ICOD
 [B][SIZE=4]Guided 2-Step Installation & Setup[/SIZE][/B]
 
 [LIST=1]
-[*]Download and run [B]Curationist-1.2.4-win11-x64.exe[/B] from GitHub Releases.
+[*]Download and run [B]Curationist-1.3.0-win11-x64.exe[/B] from GitHub Releases.
 [*]Launch Curationist and follow [B]Step 1[/B] of the Welcome & OBS Integration Setup Wizard to install the native C++ plugin bundle into OBS Studio, then restart OBS.
 [*]In OBS Studio, open [B]Tools → WebSocket Server Settings[/B], enable the WebSocket Server (default port [ICODE]4455[/ICODE]), and copy your Server Password into [B]Step 2[/B] of the wizard.
 [*]Add [B]Curationist Audio[/B], [B]Curationist Video[/B], and/or [B]Curationist Visualizer[/B] to your OBS scene, choose your audio driver in the Visualizer settings, publish a playlist, and flip [B]OB[/B] to ON!
@@ -98,14 +98,14 @@ Built by [URL='https://sorryneedboost.com']sorryneedboost.com[/URL] • Source &
 
 ---
 
-## Resource Update / Changelog Post Copy (v1.2.4)
+## Resource Update / Changelog Post Copy (v1.3.0)
 
 Use this when posting an update in the OBS Resource **Updates** tab:
 
 ```bbcode
-[B]Curationist v1.2.4[/B]
+[B]Curationist v1.3.0[/B]
 
-[B]Highlights in v1.2.x / v1.2.4:[/B]
+[B]Highlights in v1.2.x / v1.3.0:[/B]
 [LIST]
 [*][B]Welcome & OBS Integration Setup Wizard:[/B] Guided 2-step first-run wizard for one-click native OBS plugin installation/updates and OBS WebSocket v5 configuration.
 [*][B]Native Curationist Video Source & Video Studio Workspace:[/B] Zero-copy MP4/MKV/WEBM/MOV/AVI/M4V video playlist playback with GPU cross-dissolve / auto-fade (-15s to +15s) and Advance on Song Change sync.
@@ -115,5 +115,5 @@ Use this when posting an update in the OBS Resource **Updates** tab:
 [*][B]Persistent OBS WebSocket Auto-Connect:[/B] Automatic startup connection, 3-second endpoint polling, self-healing source re-binding, and default Loop + Auto-Advance initialization.
 [/LIST]
 
-[B]Download:[/B] [URL='https://github.com/obcache/curationist/releases']Curationist-1.2.4-win11-x64.exe (GitHub Releases)[/URL]
+[B]Download:[/B] [URL='https://github.com/obcache/curationist/releases']Curationist-1.3.0-win11-x64.exe (GitHub Releases)[/URL]
 ```

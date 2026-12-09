@@ -15,13 +15,15 @@ interface ManagedStorageSelectorProps {
   settings: AppSettings
   onUpdateSettings: (partial: Partial<AppSettings>) => Promise<AppSettings>
   onNotify: (msg: string) => void
+  hideLabel?: boolean
 }
 
 export const ManagedStorageSelector: React.FC<ManagedStorageSelectorProps> = ({
   domain,
   settings,
   onUpdateSettings,
-  onNotify
+  onNotify,
+  hideLabel = false
 }) => {
   const [showManageModal, setShowManageModal] = useState(false)
   const [newLabel, setNewLabel] = useState('')
@@ -156,12 +158,12 @@ export const ManagedStorageSelector: React.FC<ManagedStorageSelectorProps> = ({
           className="managed-storage-label"
           title={
             activeFolder
-              ? `Target Consolidation Path: ${activeFolder.path}`
-              : 'Select target consolidation folder'
+              ? `Selected Storage: ${activeFolder.label} (${activeFolder.path})`
+              : 'Selected Storage: select target consolidation folder'
           }
         >
           <HardDrive size={12} />
-          Selected Storage:
+          {!hideLabel && 'Selected Storage:'}
         </span>
 
         <select
@@ -216,7 +218,15 @@ export const ManagedStorageSelector: React.FC<ManagedStorageSelectorProps> = ({
       {showManageModal && (
         <div
           className="modal-backdrop"
-          onClick={() => setShowManageModal(false)}
+          onMouseDown={(e) => {
+            e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && e.currentTarget.dataset.backdropDown === '1') {
+              setShowManageModal(false)
+            }
+            e.currentTarget.dataset.backdropDown = '0'
+          }}
         >
           <div
             className="modal-window"

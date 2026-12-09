@@ -1,6 +1,8 @@
-import React, { useEffect, useState } from 'react'
-import { Check, RefreshCw, RotateCcw, Sliders, X } from 'lucide-react'
+import React, { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { Check, Layers, Plus, RefreshCw, RotateCcw, Sliders, X } from 'lucide-react'
 import type {
+  LayerInstance,
   ObsAudioDriver,
   ObsAudioSettings,
   ObsSource,
@@ -12,6 +14,13 @@ interface ObsLedToggleProps {
   active: boolean
   connected: boolean
   kind: 'audio' | 'clip' | 'video'
+  layerCode?: string
+  layers?: LayerInstance[]
+  selectedLayerId?: string
+  liveByLayerId?: Record<string, boolean>
+  onSelectLayerId?: (layerId: string) => void
+  onCreateLayer?: () => void
+  onManageLayers?: () => void
   onToggle: () => void
   onOpenSettings?: () => void
 }
@@ -20,50 +29,208 @@ export const ObsLedToggle: React.FC<ObsLedToggleProps> = ({
   active,
   connected,
   kind,
+  layerCode,
+  layers,
+  selectedLayerId,
+  liveByLayerId,
+  onSelectLayerId,
+  onCreateLayer,
+  onManageLayers,
   onToggle,
   onOpenSettings
 }) => {
+  const btnRef = useRef<HTMLButtonElement | null>(null)
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const longPressFiredRef = useRef(false)
+  const [popupPos, setPopupPos] = useState<{ x: number; y: number } | null>(null)
+
   const labelText =
     kind === 'audio'
       ? 'Curationist Audio'
       : kind === 'clip'
         ? 'Curationist Video'
         : 'Curationist Visualizer'
+  const displayCode =
+    layerCode || (kind === 'audio' ? 'A01' : kind === 'clip' ? 'V01' : 'P01')
   const stateClass = !active ? 'off' : connected ? 'on-connected' : 'on-standby'
+  const hasChannelPicker = Boolean(layers && layers.length > 0 && onSelectLayerId)
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current)
+      longPressTimerRef.current = null
+    }
+  }
+
+  const openPopupAt = (clientX?: number, clientY?: number) => {
+    if (!hasChannelPicker) return
+    const rect = btnRef.current?.getBoundingClientRect()
+    const x = clientX !== undefined ? clientX : rect ? rect.left : 20
+    const y = clientY !== undefined ? clientY : rect ? rect.top - 6 : 20
+    setPopupPos({ x, y })
+  }
+
+  useEffect(() => {
+    if (!popupPos) return
+    const doc = btnRef.current?.ownerDocument || document
+    const onPointerDown = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null
+      if (target && target.closest('.obs-channel-popup')) return
+      setPopupPos(null)
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setPopupPos(null)
+    }
+    doc.addEventListener('mousedown', onPointerDown)
+    doc.addEventListener('keydown', onKeyDown)
+    return () => {
+      doc.removeEventListener('mousedown', onPointerDown)
+      doc.removeEventListener('keydown', onKeyDown)
+    }
+  }, [popupPos])
+
+  useEffect(() => () => clearLongPress(), [])
+
+  const targetBody = btnRef.current?.ownerDocument?.body || document.body
+  const winW = btnRef.current?.ownerDocument?.defaultView?.innerWidth || window.innerWidth
+  const winH = btnRef.current?.ownerDocument?.defaultView?.innerHeight || window.innerHeight
 
   return (
-    <div className="obs-led-control-cluster">
+    <div className="obs-led-control-cluster" data-tutorial-id="obs-led-toggle">
       <button
+        ref={btnRef}
         type="button"
         className={`obs-led-toggle-btn ${stateClass}`}
+        onPointerDown={(e) => {
+          if (e.button !== 0 || !hasChannelPicker) return
+          longPressFiredRef.current = false
+          clearLongPress()
+          longPressTimerRef.current = setTimeout(() => {
+            longPressFiredRef.current = true
+            longPressTimerRef.current = null
+            openPopupAt()
+          }, 420)
+        }}
+        onPointerUp={clearLongPress}
+        onPointerLeave={clearLongPress}
+        onPointerCancel={clearLongPress}
         onClick={(e) => {
           e.stopPropagation()
+          clearLongPress()
+          if (longPressFiredRef.current) {
+            longPressFiredRef.current = false
+            return
+          }
           onToggle()
+        }}
+        onContextMenu={(e) => {
+          if (!hasChannelPicker) return
+          e.preventDefault()
+          e.stopPropagation()
+          clearLongPress()
+          openPopupAt(e.clientX, e.clientY)
         }}
         title={
           active
-            ? `OB Remote Active (${labelText}) — Shuttle controls broadcast to OBS via WebSocket. Click to return to local preview.`
-            : `Toggle OB Remote Mode (${labelText}) — Routes shuttle controls to OBS via WebSocket and stops local preview.`
+            ? `${displayCode} LIVE Active (${labelText}) — Click to return to local preview. Right-click or hold to switch layer channel.`
+            : `${displayCode} Local Preview (${labelText}) — Click to toggle LIVE broadcast to OBS. Right-click or hold to switch layer channel.`
         }
       >
         <span className="obs-led-bezel">
           <span className="obs-led-lamp" />
         </span>
-        <span className="obs-led-text">OB</span>
+        <span className="obs-led-text">{displayCode}</span>
       </button>
       {onOpenSettings && (
         <button
           type="button"
-          className="icon-btn obs-led-gear-btn"
+          className={`icon-btn obs-led-gear-btn ${stateClass}`}
           onClick={(e) => {
             e.stopPropagation()
             onOpenSettings()
           }}
-          title={`Configure OBS ${labelText} Source Settings`}
+          title={`Configure OBS ${labelText} (${displayCode}) Driver Settings`}
         >
-          <Sliders size={12} />
+          <Sliders size={13} strokeWidth={2.2} />
         </button>
       )}
+
+      {popupPos &&
+        hasChannelPicker &&
+        createPortal(
+          <div
+            className="obs-channel-popup"
+            style={{
+              left: Math.max(8, Math.min(popupPos.x, winW - 246)),
+              top: Math.max(8, Math.min(popupPos.y, winH - 220)),
+              transform: popupPos.y > winH - 220 ? 'translateY(-100%)' : undefined
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="obs-channel-popup-header">
+              <span>{labelText} Layers</span>
+              <span className="obs-channel-popup-hint">Select Channel</span>
+            </div>
+            <div className="obs-channel-popup-list">
+              {(layers || []).map((layer) => {
+                const isSelected = layer.id === (selectedLayerId || layerCode)
+                const layerLive = Boolean(liveByLayerId?.[layer.id])
+                const dotClass = !layerLive
+                  ? 'off'
+                  : connected
+                    ? 'on-connected'
+                    : 'on-standby'
+                return (
+                  <button
+                    key={layer.id}
+                    type="button"
+                    className={`obs-channel-popup-item ${isSelected ? 'selected' : ''}`}
+                    onClick={() => {
+                      onSelectLayerId?.(layer.id)
+                      setPopupPos(null)
+                    }}
+                  >
+                    <span className={`obs-channel-dot ${dotClass}`} />
+                    <span className="obs-channel-code">{layer.code}</span>
+                    <span className="obs-channel-meta">
+                      {layer.name || layer.obsSourceName || 'Local / Unattached'}
+                    </span>
+                    {isSelected && <Check size={12} className="obs-channel-check" />}
+                  </button>
+                )
+              })}
+            </div>
+            {(onCreateLayer || onManageLayers) && (
+              <div className="obs-channel-popup-footer">
+                {onCreateLayer && (
+                  <button
+                    type="button"
+                    className="obs-channel-popup-action"
+                    onClick={() => {
+                      setPopupPos(null)
+                      onCreateLayer()
+                    }}
+                  >
+                    <Plus size={12} /> New Layer
+                  </button>
+                )}
+                {onManageLayers && (
+                  <button
+                    type="button"
+                    className="obs-channel-popup-action"
+                    onClick={() => {
+                      setPopupPos(null)
+                      onManageLayers()
+                    }}
+                  >
+                    <Layers size={12} /> Manage...
+                  </button>
+                )}
+              </div>
+            )}
+          </div>,
+          targetBody
+        )}
     </div>
   )
 }
@@ -74,6 +241,7 @@ interface ObsAudioSettingsModalProps {
   onSelectSourceId: (id: string) => void
   onClose: () => void
   onNotify: (msg: string) => void
+  onSaved?: () => void
 }
 
 export const ObsAudioSettingsModal: React.FC<ObsAudioSettingsModalProps> = ({
@@ -81,7 +249,8 @@ export const ObsAudioSettingsModal: React.FC<ObsAudioSettingsModalProps> = ({
   sources,
   onSelectSourceId,
   onClose,
-  onNotify
+  onNotify,
+  onSaved
 }) => {
   const audioSources = sources.filter((s) => s.kind === 'audio')
   const effectiveSourceId =
@@ -132,6 +301,7 @@ export const ObsAudioSettingsModal: React.FC<ObsAudioSettingsModalProps> = ({
         )
       }
       onNotify('Saved Curationist Audio artwork & playback settings in OBS')
+      onSaved?.()
       onClose()
     } catch (err: any) {
       setError(err?.message || String(err))
@@ -153,7 +323,22 @@ export const ObsAudioSettingsModal: React.FC<ObsAudioSettingsModalProps> = ({
   ]
 
   return (
-    <div className="modal-backdrop" onClick={() => !busy && onClose()}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+      }}
+      onClick={(e) => {
+        if (
+          !busy &&
+          e.target === e.currentTarget &&
+          e.currentTarget.dataset.backdropDown === '1'
+        ) {
+          onClose()
+        }
+        e.currentTarget.dataset.backdropDown = '0'
+      }}
+    >
       <form
         className="modal-window"
         style={{ width: 560 }}
@@ -484,6 +669,7 @@ interface ObsVideoSettingsModalProps {
   onSelectSourceId: (id: string) => void
   onClose: () => void
   onNotify: (msg: string) => void
+  onSaved?: () => void
 }
 
 export const ObsVideoSettingsModal: React.FC<ObsVideoSettingsModalProps> = ({
@@ -491,7 +677,8 @@ export const ObsVideoSettingsModal: React.FC<ObsVideoSettingsModalProps> = ({
   sources,
   onSelectSourceId,
   onClose,
-  onNotify
+  onNotify,
+  onSaved
 }) => {
   const videoSources = sources.filter((s) => s.kind === 'video')
   const effectiveSourceId =
@@ -552,6 +739,7 @@ export const ObsVideoSettingsModal: React.FC<ObsVideoSettingsModalProps> = ({
         )
       }
       onNotify('Saved Curationist Visualizer settings & audio driver in OBS')
+      onSaved?.()
       onClose()
     } catch (err: any) {
       setError(err?.message || String(err))
@@ -561,7 +749,22 @@ export const ObsVideoSettingsModal: React.FC<ObsVideoSettingsModalProps> = ({
   }
 
   return (
-    <div className="modal-backdrop" onClick={() => !busy && onClose()}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+      }}
+      onClick={(e) => {
+        if (
+          !busy &&
+          e.target === e.currentTarget &&
+          e.currentTarget.dataset.backdropDown === '1'
+        ) {
+          onClose()
+        }
+        e.currentTarget.dataset.backdropDown = '0'
+      }}
+    >
       <form
         className="modal-window"
         style={{ width: 520 }}
@@ -824,6 +1027,7 @@ interface ObsClipSettingsModalProps {
   onSelectSourceId: (id: string) => void
   onClose: () => void
   onNotify: (msg: string) => void
+  onSaved?: () => void
 }
 
 export const ObsClipSettingsModal: React.FC<ObsClipSettingsModalProps> = ({
@@ -831,7 +1035,8 @@ export const ObsClipSettingsModal: React.FC<ObsClipSettingsModalProps> = ({
   sources,
   onSelectSourceId,
   onClose,
-  onNotify
+  onNotify,
+  onSaved
 }) => {
   const clipSources = sources.filter((s) => s.kind === 'clip')
   const effectiveSourceId =
@@ -876,6 +1081,7 @@ export const ObsClipSettingsModal: React.FC<ObsClipSettingsModalProps> = ({
         status.crossfadeSec ?? 0
       )
       onNotify('Saved Curationist Video playback & crossfade settings in OBS')
+      onSaved?.()
       onClose()
     } catch (err: any) {
       setError(err?.message || String(err))
@@ -885,7 +1091,22 @@ export const ObsClipSettingsModal: React.FC<ObsClipSettingsModalProps> = ({
   }
 
   return (
-    <div className="modal-backdrop" onClick={() => !busy && onClose()}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+      }}
+      onClick={(e) => {
+        if (
+          !busy &&
+          e.target === e.currentTarget &&
+          e.currentTarget.dataset.backdropDown === '1'
+        ) {
+          onClose()
+        }
+        e.currentTarget.dataset.backdropDown = '0'
+      }}
+    >
       <form
         className="modal-window"
         style={{ width: 480 }}

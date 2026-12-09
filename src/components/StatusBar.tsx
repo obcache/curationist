@@ -46,7 +46,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         : Boolean(presetState?.isModified)
 
   return (
-    <footer className={`statusbar ${isModified ? 'has-draft' : ''}`}>
+    <footer className={`statusbar ${isModified ? 'has-draft' : ''}`} data-tutorial-id="status-bar">
       <div className="statusbar-group">
         <span className="statusbar-item">
           <Database size={12} />

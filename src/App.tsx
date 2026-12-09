@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ActivityBar } from './components/ActivityBar'
 import { AudioPlayerBar } from './components/AudioPlayerBar'
 import { BrandLogo } from './components/BrandLogo'
+import { LayerManagerModal } from './components/LayerInstanceSelector'
 import { MusicWorkspace } from './components/MusicWorkspace'
 import { OutputLogPanel } from './components/OutputLogPanel'
 import { PreferencesModal } from './components/PreferencesModal'
@@ -9,9 +10,14 @@ import { PresetWorkspace } from './components/PresetWorkspace'
 import { SetupWizardModal } from './components/SetupWizardModal'
 import { StatusBar } from './components/StatusBar'
 import { TitleBar, type PanelViewItem } from './components/TitleBar'
+import { TutorialBar } from './components/TutorialBar'
+import { UserGuideModal } from './components/UserGuideModal'
 import { VideoWorkspace } from './components/VideoWorkspace'
 import type {
   AppSettings,
+  EffectiveLocalPlaybackConfig,
+  LayerInstance,
+  LayerType,
   LogEntry,
   Mp3Track,
   MusicWorkspaceState,
@@ -29,13 +35,43 @@ export const App: React.FC = () => {
   const [presetState, setPresetState] = useState<PresetWorkspaceState | null>(null)
   const [showPreferences, setShowPreferences] = useState(false)
   const [showSetupWizard, setShowSetupWizard] = useState(false)
+  const [showUserGuide, setShowUserGuide] = useState(false)
+  const [guideTargetSectionId, setGuideTargetSectionId] = useState<string | null>(null)
+  const [tutorialMode, setTutorialMode] = useState(false)
   const [statusMessage, setStatusMessage] = useState('Ready')
   const [layoutResetCounter, setLayoutResetCounter] = useState(0)
 
-  // Independent "OB" Remote Mode LED toggles for Audio, Video, and Visualizer Shuttles
-  const [obsAudioMode, setObsAudioMode] = useState(false)
-  const [obsClipMode, setObsClipMode] = useState(false)
-  const [obsVideoMode, setObsVideoMode] = useState(false)
+  // Multi-Instance Compositing Layer state (A01.., V01.., P01.., + future layer types)
+  const [layers, setLayers] = useState<LayerInstance[]>([])
+  const [activeLayerIds, setActiveLayerIds] = useState<Record<LayerType, string>>({
+    audio: 'A01',
+    video: 'V01',
+    preset: 'P01'
+  })
+  const [liveByLayerId, setLiveByLayerId] = useState<Record<string, boolean>>({})
+  const [managingLayerType, setManagingLayerType] = useState<LayerType | null>(null)
+
+  const audioLayers = useMemo(() => layers.filter((l) => l.layerType === 'audio'), [layers])
+  const videoLayers = useMemo(() => layers.filter((l) => l.layerType === 'video'), [layers])
+  const presetLayers = useMemo(() => layers.filter((l) => l.layerType === 'preset'), [layers])
+
+  const activeAudioLayer = useMemo(
+    () => audioLayers.find((l) => l.id === activeLayerIds.audio) || audioLayers[0] || null,
+    [audioLayers, activeLayerIds.audio]
+  )
+  const activeVideoLayer = useMemo(
+    () => videoLayers.find((l) => l.id === activeLayerIds.video) || videoLayers[0] || null,
+    [videoLayers, activeLayerIds.video]
+  )
+  const activePresetLayer = useMemo(
+    () => presetLayers.find((l) => l.id === activeLayerIds.preset) || presetLayers[0] || null,
+    [presetLayers, activeLayerIds.preset]
+  )
+
+  const obsAudioMode = Boolean(activeAudioLayer && liveByLayerId[activeAudioLayer.id])
+  const obsClipMode = Boolean(activeVideoLayer && liveByLayerId[activeVideoLayer.id])
+  const obsVideoMode = Boolean(activePresetLayer && liveByLayerId[activePresetLayer.id])
+
   const [obsConnection, setObsConnection] = useState<ObsConnectionState>({
     connected: false,
     sessionId: null,
@@ -100,6 +136,139 @@ export const App: React.FC = () => {
   // Audio player state
   const [currentTrack, setCurrentTrack] = useState<Mp3Track | null>(null)
   const [playQueue, setPlayQueue] = useState<Mp3Track[]>([])
+  const [obsDriverSyncNonce, setObsDriverSyncNonce] = useState(0)
+  const [obsMirroredLocal, setObsMirroredLocal] = useState<Partial<{
+    audio: EffectiveLocalPlaybackConfig['audio']
+    video: EffectiveLocalPlaybackConfig['video']
+    preset: EffectiveLocalPlaybackConfig['preset']
+  }>>({})
+
+  // Mirror connected OBS driver settings into local preview config when master checkbox is checked
+  useEffect(() => {
+    if (!settings?.useObsDriverSettingsForLocalPreview || !obsConnection.connected) {
+      return
+    }
+    let cancelled = false
+    const audioSourceId =
+      settings.selectedObsAudioSourceId ||
+      obsConnection.sources.find((s) => s.kind === 'audio')?.sourceId ||
+      ''
+    const clipSourceId =
+      settings.selectedObsClipSourceId ||
+      obsConnection.sources.find((s) => s.kind === 'clip')?.sourceId ||
+      ''
+    const videoSourceId =
+      settings.selectedObsVideoSourceId ||
+      obsConnection.sources.find((s) => s.kind === 'video')?.sourceId ||
+      ''
+
+    const fetchDrivers = async () => {
+      const next: Partial<{
+        audio: EffectiveLocalPlaybackConfig['audio']
+        video: EffectiveLocalPlaybackConfig['video']
+        preset: EffectiveLocalPlaybackConfig['preset']
+      }> = {}
+
+      if (audioSourceId) {
+        try {
+          const [art, st] = await Promise.all([
+            window.curationist.getObsAudioSettings(audioSourceId),
+            window.curationist.getObsSourceStatus(audioSourceId)
+          ])
+          next.audio = {
+            crossfadeSec: art.crossfadeSec ?? st.crossfadeSec ?? 0,
+            loop: st.loop ?? true,
+            shuffle: st.shuffle ?? false
+          }
+        } catch {
+          // ignore transient OBS error
+        }
+      }
+
+      if (clipSourceId) {
+        try {
+          const st = await window.curationist.getObsSourceStatus(clipSourceId)
+          next.video = {
+            crossfadeSec: st.crossfadeSec ?? 0,
+            loop: st.loop ?? true,
+            shuffle: st.shuffle ?? false,
+            advanceOnSongChange: Boolean(st.advanceOnSongChange)
+          }
+        } catch {
+          // ignore transient OBS error
+        }
+      }
+
+      if (videoSourceId) {
+        try {
+          const [vs, st] = await Promise.all([
+            window.curationist.getObsVideoSettings(videoSourceId),
+            window.curationist.getObsSourceStatus(videoSourceId)
+          ])
+          next.preset = {
+            autoAdvance: st.autoAdvance ?? true,
+            intervalSec: Math.max(3, Math.round((st.presetIntervalMs || 15000) / 1000)),
+            transitionMs: vs.transitionMs ?? 2500,
+            loop: st.loop ?? true,
+            shuffle: st.shuffle ?? false,
+            advanceOnSongChange: Boolean(st.advanceOnSongChange)
+          }
+        } catch {
+          // ignore transient OBS error
+        }
+      }
+
+      if (!cancelled) {
+        setObsMirroredLocal((prev) => ({
+          audio: next.audio ?? prev.audio,
+          video: next.video ?? prev.video,
+          preset: next.preset ?? prev.preset
+        }))
+      }
+    }
+
+    void fetchDrivers()
+    return () => {
+      cancelled = true
+    }
+  }, [
+    settings?.useObsDriverSettingsForLocalPreview,
+    settings?.selectedObsAudioSourceId,
+    settings?.selectedObsClipSourceId,
+    settings?.selectedObsVideoSourceId,
+    obsConnection.connected,
+    obsConnection.sources.length,
+    obsDriverSyncNonce
+  ])
+
+  const effectiveLocalPlayback: EffectiveLocalPlaybackConfig = useMemo(() => {
+    const useObs = Boolean(settings?.useObsDriverSettingsForLocalPreview)
+    const localAudio = {
+      crossfadeSec: settings?.localAudioCrossfadeSec ?? 0,
+      loop: settings?.localAudioLoop !== false,
+      shuffle: Boolean(settings?.localAudioShuffle)
+    }
+    const localVideo = {
+      crossfadeSec: settings?.localVideoCrossfadeSec ?? 0,
+      loop: settings?.localVideoLoop !== false,
+      shuffle: Boolean(settings?.localVideoShuffle),
+      advanceOnSongChange: Boolean(settings?.localVideoAdvanceOnSongChange)
+    }
+    const localPreset = {
+      autoAdvance: settings?.localPresetAutoAdvance !== false,
+      intervalSec: Math.max(3, settings?.localPresetIntervalSec ?? 15),
+      transitionMs: Math.max(0, settings?.localPresetTransitionMs ?? 2500),
+      loop: settings?.localPresetLoop !== false,
+      shuffle: Boolean(settings?.localPresetShuffle),
+      advanceOnSongChange: Boolean(settings?.localPresetAdvanceOnSongChange)
+    }
+    return {
+      source: useObs && obsConnection.connected ? 'obs' : 'local',
+      audio: useObs && obsMirroredLocal.audio ? obsMirroredLocal.audio : localAudio,
+      video: useObs && obsMirroredLocal.video ? obsMirroredLocal.video : localVideo,
+      preset: useObs && obsMirroredLocal.preset ? obsMirroredLocal.preset : localPreset
+    }
+  }, [settings, obsConnection.connected, obsMirroredLocal])
 
   const notify = useCallback((msg: string) => {
     setStatusMessage(msg)
@@ -116,13 +285,14 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const loadAll = async () => {
-      const [s, m, v, p, logs, obsConn] = await Promise.all([
+      const [s, m, v, p, logs, obsConn, loadedLayers] = await Promise.all([
         window.curationist.getSettings(),
         window.curationist.getMusicState(),
         window.curationist.getVideoState(),
         window.curationist.getPresetState(),
         window.curationist.getLogsSnapshot(),
-        window.curationist.getObsConnectionState()
+        window.curationist.getObsConnectionState(),
+        window.curationist.getLayerInstances()
       ])
       setSettings(s)
       setMusicState(m)
@@ -131,6 +301,7 @@ export const App: React.FC = () => {
       setLogEntries(logs.entries)
       setLogFilePath(logs.logFilePath)
       setObsConnection(obsConn)
+      setLayers(loadedLayers)
       if (s.showSetupWizardOnStartup !== false || !s.setupWizardCompleted) {
         setShowSetupWizard(true)
       }
@@ -204,7 +375,13 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+      if (e.key === 'F1') {
+        e.preventDefault()
+        setShowUserGuide((prev) => {
+          if (prev) setGuideTargetSectionId(null)
+          return !prev
+        })
+      } else if ((e.ctrlKey || e.metaKey) && e.key === ',') {
         e.preventDefault()
         setShowPreferences(true)
       } else if ((e.ctrlKey || e.metaKey) && e.key === '1') {
@@ -258,8 +435,14 @@ export const App: React.FC = () => {
           )
           if (!disposed) {
             setObsConnection(connected)
-            const nextSettings = await window.curationist.getSettings()
-            if (!disposed) setSettings(nextSettings)
+            const [nextSettings, nextLayers] = await Promise.all([
+              window.curationist.getSettings(),
+              window.curationist.getLayerInstances()
+            ])
+            if (!disposed) {
+              setSettings(nextSettings)
+              setLayers(nextLayers)
+            }
           }
         } else {
           await window.curationist.refreshObsSources()
@@ -268,7 +451,13 @@ export const App: React.FC = () => {
             setObsConnection((prev) => {
               const prevSig = `${prev.connected}:${prev.endpoint}:${prev.sources.map((s) => `${s.sourceId}:${s.name}:${s.kind}`).join('|')}`
               const nextSig = `${refreshed.connected}:${refreshed.endpoint}:${refreshed.sources.map((s) => `${s.sourceId}:${s.name}:${s.kind}`).join('|')}`
-              return prevSig === nextSig ? prev : refreshed
+              if (prevSig !== nextSig) {
+                void window.curationist.getLayerInstances().then((nextL) => {
+                  if (!disposed) setLayers(nextL)
+                })
+                return refreshed
+              }
+              return prev
             })
           }
         }
@@ -313,11 +502,11 @@ export const App: React.FC = () => {
         setObsConnection(next)
         const nextSettings = await window.curationist.getSettings()
         setSettings(nextSettings)
-        notify(`OB Remote Active (${label}) — Connected to OBS WebSocket`)
+        notify(`LIVE Mode Active (${label}) — Connected to OBS WebSocket`)
         return true
       } catch {
         notify(
-          `OB Remote Enabled (${label}) — OBS WebSocket not connected yet (configure in Preferences -> OBS Integration)`
+          `LIVE Mode Enabled (${label}) — OBS WebSocket not connected yet (configure in Preferences -> OBS Integration)`
         )
         return false
       }
@@ -325,56 +514,223 @@ export const App: React.FC = () => {
     [obsConnection.connected, settings?.obsWebsocketUrl, settings?.obsWebsocketPassword, notify]
   )
 
-  const handleToggleObsAudioMode = useCallback(() => {
-    setObsAudioMode((prev) => {
-      const next = !prev
-      if (next) {
-        void ensureObsConnectedForToggle('Curationist Audio')
-      } else {
-        notify('OB Audio Remote OFF — Shuttle controls returned to local preview')
-      }
-      return next
-    })
-  }, [ensureObsConnectedForToggle, notify])
+  const handleSelectActiveLayerId = useCallback((layerType: LayerType, layerId: string) => {
+    setActiveLayerIds((prev) => ({ ...prev, [layerType]: layerId }))
+  }, [])
 
-  const handleToggleObsClipMode = useCallback(() => {
-    setObsClipMode((prev) => {
-      const next = !prev
-      if (next) {
-        void ensureObsConnectedForToggle('Curationist Video')
-      } else {
-        notify('OB Video Remote OFF — Video shuttle controls returned to local preview')
+  const handleCreateLayer = useCallback(
+    async (
+      layerType: LayerType,
+      opts?: { name?: string; obsSourceId?: string; obsSourceName?: string; stagedPlaylistId?: string | null }
+    ): Promise<LayerInstance | null> => {
+      try {
+        const res = await window.curationist.createLayerInstance(layerType, opts)
+        setLayers(res.layers)
+        setActiveLayerIds((prev) => ({ ...prev, [layerType]: res.created.id }))
+        notify(
+          `Created layer ${res.created.code}${res.created.name ? ` (${res.created.name})` : ''}${
+            res.created.obsSourceName ? ` bound to "${res.created.obsSourceName}"` : ''
+          }`
+        )
+        return res.created
+      } catch (err: any) {
+        notify(`Failed to create layer: ${err?.message || String(err)}`)
+        return null
       }
-      return next
-    })
-  }, [ensureObsConnectedForToggle, notify])
+    },
+    [notify]
+  )
 
-  const handleToggleObsVideoMode = useCallback(() => {
-    setObsVideoMode((prev) => {
-      const next = !prev
-      if (next) {
-        void ensureObsConnectedForToggle('Curationist Visualizer')
-      } else {
-        notify('OB Visualizer Remote OFF — Preset shuttle controls returned to local projectM preview')
+  const handleUpdateLayer = useCallback(
+    async (
+      layerId: string,
+      patch: {
+        name?: string
+        obsSourceId?: string
+        obsSourceName?: string
+        stagedPlaylistId?: string | null
+        isModified?: boolean
       }
-      return next
-    })
-  }, [ensureObsConnectedForToggle, notify])
+    ) => {
+      try {
+        const nextLayers = await window.curationist.updateLayerInstance(layerId, patch)
+        setLayers(nextLayers)
+        const target = nextLayers.find((l) => l.id === layerId)
+        if (patch.stagedPlaylistId !== undefined && target) {
+          if (target.layerType === 'audio') {
+            setMusicState(await window.curationist.getMusicState())
+          } else if (target.layerType === 'video') {
+            setVideoState(await window.curationist.getVideoState())
+          } else if (target.layerType === 'preset') {
+            setPresetState(await window.curationist.getPresetState())
+          }
+        }
+        if (patch.obsSourceId !== undefined) {
+          setSettings(await window.curationist.getSettings())
+          setObsDriverSyncNonce((n) => n + 1)
+        }
+      } catch (err: any) {
+        notify(`Failed to update layer ${layerId}: ${err?.message || String(err)}`)
+      }
+    },
+    [notify]
+  )
 
-  const handleSetAllObsModes = useCallback(
-    (enabled: boolean) => {
-      setObsAudioMode(enabled)
-      setObsClipMode(enabled)
-      setObsVideoMode(enabled)
-      if (enabled) {
-        void ensureObsConnectedForToggle('All 3 OBS Plugins')
-        notify('Master OB Toggle ON — Audio, Video & Visualizer linked to OBS')
-      } else {
-        notify('Master OB Toggle OFF — All 3 plugins returned to local preview')
+  const handleDeleteLayer = useCallback(
+    async (layerId: string) => {
+      try {
+        const deleted = layers.find((l) => l.id === layerId)
+        const nextLayers = await window.curationist.deleteLayerInstance(layerId)
+        setLayers(nextLayers)
+        setLiveByLayerId((prev) => {
+          const copy = { ...prev }
+          delete copy[layerId]
+          return copy
+        })
+        if (deleted) {
+          const remaining = nextLayers.filter((l) => l.layerType === deleted.layerType)
+          if (activeLayerIds[deleted.layerType] === layerId && remaining[0]) {
+            setActiveLayerIds((prev) => ({ ...prev, [deleted.layerType]: remaining[0].id }))
+          }
+        }
+        notify(`Deleted layer ${layerId}`)
+      } catch (err: any) {
+        notify(`Delete layer failed: ${err?.message || String(err)}`)
       }
+    },
+    [layers, activeLayerIds, notify]
+  )
+
+  const handlePublishLayer = useCallback(
+    async (layerId: string) => {
+      try {
+        const res = await window.curationist.publishLayerInstance(layerId)
+        setLayers(res.layers)
+        if (res.layer.layerType === 'audio') {
+          setMusicState(await window.curationist.getMusicState())
+        } else if (res.layer.layerType === 'video') {
+          setVideoState(await window.curationist.getVideoState())
+        } else if (res.layer.layerType === 'preset') {
+          setPresetState(await window.curationist.getPresetState())
+        }
+        notify(res.message)
+      } catch (err: any) {
+        notify(`Publish layer ${layerId} failed: ${err?.message || String(err)}`)
+      }
+    },
+    [notify]
+  )
+
+  const handleToggleLayerLive = useCallback(
+    (layer: LayerInstance | null, fallbackLabel: string) => {
+      const id = layer?.id
+      if (!id) return
+      const label = `${layer.code}${layer.name ? ` (${layer.name})` : ` (${fallbackLabel})`}`
+      setLiveByLayerId((prev) => {
+        const next = !prev[id]
+        if (next) {
+          void ensureObsConnectedForToggle(label)
+        } else {
+          notify(`${layer.code} LIVE OFF — Returned to local preview`)
+        }
+        return { ...prev, [id]: next }
+      })
     },
     [ensureObsConnectedForToggle, notify]
   )
+
+  const handleToggleObsAudioMode = useCallback(() => {
+    handleToggleLayerLive(activeAudioLayer, 'Curationist Audio')
+  }, [handleToggleLayerLive, activeAudioLayer])
+
+  const handleToggleObsClipMode = useCallback(() => {
+    handleToggleLayerLive(activeVideoLayer, 'Curationist Video')
+  }, [handleToggleLayerLive, activeVideoLayer])
+
+  const handleToggleObsVideoMode = useCallback(() => {
+    handleToggleLayerLive(activePresetLayer, 'Curationist Visualizer')
+  }, [handleToggleLayerLive, activePresetLayer])
+
+  const handleSetAllObsModes = useCallback(
+    (enabled: boolean) => {
+      setLiveByLayerId((prev) => {
+        const next = { ...prev }
+        if (enabled) {
+          if (activeAudioLayer) next[activeAudioLayer.id] = true
+          if (activeVideoLayer) next[activeVideoLayer.id] = true
+          if (activePresetLayer) next[activePresetLayer.id] = true
+        } else {
+          for (const l of layers) {
+            next[l.id] = false
+          }
+        }
+        return next
+      })
+      if (enabled) {
+        void ensureObsConnectedForToggle('All Active Layers')
+        notify(
+          `Master LIVE Toggle ON — ${activeAudioLayer?.code || 'A01'}, ${activeVideoLayer?.code || 'V01'} & ${activePresetLayer?.code || 'P01'} linked to OBS`
+        )
+      } else {
+        notify('Master LIVE Toggle OFF — All layers returned to local preview')
+      }
+    },
+    [
+      activeAudioLayer,
+      activeVideoLayer,
+      activePresetLayer,
+      layers,
+      ensureObsConnectedForToggle,
+      notify
+    ]
+  )
+
+  // Resolved OBS source ID for each currently focused layer instance
+  const activeObsAudioSourceId =
+    activeAudioLayer?.obsSourceId ||
+    (activeAudioLayer?.orderIndex === 0
+      ? settings?.selectedObsAudioSourceId ||
+        obsConnection.sources.find((s) => s.kind === 'audio')?.sourceId ||
+        ''
+      : '')
+  const activeObsClipSourceId =
+    activeVideoLayer?.obsSourceId ||
+    (activeVideoLayer?.orderIndex === 0
+      ? settings?.selectedObsClipSourceId ||
+        obsConnection.sources.find((s) => s.kind === 'clip')?.sourceId ||
+        ''
+      : '')
+  const activeObsVideoSourceId =
+    activePresetLayer?.obsSourceId ||
+    (activePresetLayer?.orderIndex === 0
+      ? settings?.selectedObsVideoSourceId ||
+        obsConnection.sources.find((s) => s.kind === 'video')?.sourceId ||
+        ''
+      : '')
+
+  // All LIVE-armed OBS source IDs per layer type for Master Play/Fade macros
+  const armedObsSourceIds = useMemo(() => {
+    const collect = (list: LayerInstance[], fallbackId: string) => {
+      const armed = list
+        .filter((l) => liveByLayerId[l.id] && l.obsSourceId)
+        .map((l) => l.obsSourceId)
+      if (armed.length > 0) return Array.from(new Set(armed))
+      return fallbackId ? [fallbackId] : []
+    }
+    return {
+      audioSourceIds: collect(audioLayers, activeObsAudioSourceId),
+      clipSourceIds: collect(videoLayers, activeObsClipSourceId),
+      videoSourceIds: collect(presetLayers, activeObsVideoSourceId)
+    }
+  }, [
+    audioLayers,
+    videoLayers,
+    presetLayers,
+    liveByLayerId,
+    activeObsAudioSourceId,
+    activeObsClipSourceId,
+    activeObsVideoSourceId
+  ])
 
   const [focusTrackRequest, setFocusTrackRequest] = useState<{
     trackId?: string
@@ -419,6 +775,7 @@ export const App: React.FC = () => {
             : [track]
       }
       const targetSourceId =
+        activeObsAudioSourceId ||
         settings?.selectedObsAudioSourceId ||
         obsConnection.sources.find((s) => s.kind === 'audio')?.sourceId
 
@@ -485,10 +842,22 @@ export const App: React.FC = () => {
     setPlayQueue(effectiveQueue)
   }
 
-  const handleStepTrack = (delta: -1 | 1) => {
+  const handleStepTrack = (delta: -1 | 1, isAutoAdvance = false) => {
     if (!currentTrack || playQueue.length === 0) return
     const idx = playQueue.findIndex((t) => t.id === currentTrack.id)
     if (idx === -1) return
+    if (effectiveLocalPlayback.audio.shuffle && playQueue.length > 1 && delta > 0) {
+      let nextIdx = idx
+      for (let attempt = 0; attempt < 8 && nextIdx === idx; attempt++) {
+        nextIdx = Math.floor(Math.random() * playQueue.length)
+      }
+      if (nextIdx === idx) nextIdx = (idx + 1) % playQueue.length
+      setCurrentTrack(playQueue[nextIdx])
+      return
+    }
+    if (isAutoAdvance && delta > 0 && !effectiveLocalPlayback.audio.loop && idx >= playQueue.length - 1) {
+      return
+    }
     const nextIdx = (idx + delta + playQueue.length) % playQueue.length
     setCurrentTrack(playQueue[nextIdx])
   }
@@ -575,9 +944,18 @@ export const App: React.FC = () => {
         onNewPresetInMilkLab={() => void handleNewPresetInMilkLab()}
         onEditSelectedPresetInMilkLab={() => void handleEditSelectedPresetInMilkLab()}
         canEditSelectedPreset={presetState.presets.length > 0}
+        showUserGuide={showUserGuide}
+        onToggleUserGuide={() => {
+          setShowUserGuide((prev) => {
+            if (prev) setGuideTargetSectionId(null)
+            return !prev
+          })
+        }}
+        tutorialMode={tutorialMode}
+        onToggleTutorialMode={() => setTutorialMode((prev) => !prev)}
       />
 
-      <div className="workbench">
+      <div className="workbench" data-tutorial-id="layout-workbench">
         <ActivityBar
           workspace={workspace}
           onSelectWorkspace={setWorkspace}
@@ -592,7 +970,10 @@ export const App: React.FC = () => {
             state={musicState}
             settings={settings}
             onUpdateSettings={handleUpdateSettings}
-            onStateChange={setMusicState}
+            onStateChange={(next) => {
+              setMusicState(next)
+              void window.curationist.getLayerInstances().then(setLayers).catch(() => {})
+            }}
             onPlayTrack={handlePlayTrack}
             playingTrackId={currentTrack?.id}
             focusTrackRequest={focusTrackRequest}
@@ -600,13 +981,25 @@ export const App: React.FC = () => {
             layoutResetCounter={layoutResetCounter}
             onPanelsChange={setMusicPanels}
             panelActionRef={musicActionRef}
+            layers={audioLayers}
+            selectedLayerId={activeAudioLayer?.id || 'A01'}
+            liveByLayerId={liveByLayerId}
+            obsConnection={obsConnection}
+            onSelectLayerId={(id) => handleSelectActiveLayerId('audio', id)}
+            onCreateLayer={(opts) => handleCreateLayer('audio', opts)}
+            onUpdateLayer={handleUpdateLayer}
+            onDeleteLayer={handleDeleteLayer}
+            onPublishLayer={handlePublishLayer}
           />
         ) : workspace === 'video' ? (
           <VideoWorkspace
             state={videoState}
             settings={settings}
             onUpdateSettings={handleUpdateSettings}
-            onStateChange={setVideoState}
+            onStateChange={(next) => {
+              setVideoState(next)
+              void window.curationist.getLayerInstances().then(setLayers).catch(() => {})
+            }}
             onNotify={notify}
             layoutResetCounter={layoutResetCounter}
             onPanelsChange={setVideoPanels}
@@ -614,17 +1007,36 @@ export const App: React.FC = () => {
             obsClipMode={obsClipMode}
             onToggleObsClipMode={handleToggleObsClipMode}
             obsConnection={obsConnection}
-            selectedObsClipSourceId={settings.selectedObsClipSourceId || ''}
+            selectedObsClipSourceId={activeObsClipSourceId}
             onSelectObsClipSourceId={(id) => {
-              void handleUpdateSettings({ selectedObsClipSourceId: id })
+              if (activeVideoLayer) {
+                const matched = obsConnection.sources.find((s) => s.sourceId === id)
+                void handleUpdateLayer(activeVideoLayer.id, {
+                  obsSourceId: id,
+                  obsSourceName: matched?.name || ''
+                })
+              } else {
+                void handleUpdateSettings({ selectedObsClipSourceId: id })
+              }
             }}
+            layers={videoLayers}
+            selectedLayerId={activeVideoLayer?.id || 'V01'}
+            liveByLayerId={liveByLayerId}
+            onSelectLayerId={(id) => handleSelectActiveLayerId('video', id)}
+            onCreateLayer={(opts) => handleCreateLayer('video', opts)}
+            onUpdateLayer={handleUpdateLayer}
+            onDeleteLayer={handleDeleteLayer}
+            onPublishLayer={handlePublishLayer}
           />
         ) : (
           <PresetWorkspace
             state={presetState}
             settings={settings}
             onUpdateSettings={handleUpdateSettings}
-            onStateChange={setPresetState}
+            onStateChange={(next) => {
+              setPresetState(next)
+              void window.curationist.getLayerInstances().then(setLayers).catch(() => {})
+            }}
             onNotify={notify}
             layoutResetCounter={layoutResetCounter}
             onPanelsChange={setPresetPanels}
@@ -633,10 +1045,26 @@ export const App: React.FC = () => {
             obsVideoMode={obsVideoMode}
             onToggleObsVideoMode={handleToggleObsVideoMode}
             obsConnection={obsConnection}
-            selectedObsVideoSourceId={settings.selectedObsVideoSourceId || ''}
+            selectedObsVideoSourceId={activeObsVideoSourceId}
             onSelectObsVideoSourceId={(id) => {
-              void handleUpdateSettings({ selectedObsVideoSourceId: id })
+              if (activePresetLayer) {
+                const matched = obsConnection.sources.find((s) => s.sourceId === id)
+                void handleUpdateLayer(activePresetLayer.id, {
+                  obsSourceId: id,
+                  obsSourceName: matched?.name || ''
+                })
+              } else {
+                void handleUpdateSettings({ selectedObsVideoSourceId: id })
+              }
             }}
+            layers={presetLayers}
+            selectedLayerId={activePresetLayer?.id || 'P01'}
+            liveByLayerId={liveByLayerId}
+            onSelectLayerId={(id) => handleSelectActiveLayerId('preset', id)}
+            onCreateLayer={(opts) => handleCreateLayer('preset', opts)}
+            onUpdateLayer={handleUpdateLayer}
+            onDeleteLayer={handleDeleteLayer}
+            onPublishLayer={handlePublishLayer}
           />
         )}
       </div>
@@ -653,12 +1081,27 @@ export const App: React.FC = () => {
         />
       )}
 
+      <TutorialBar
+        enabled={tutorialMode}
+        onDisable={() => setTutorialMode(false)}
+        onOpenGuideSection={(secId) => {
+          setGuideTargetSectionId(secId)
+          setShowUserGuide(true)
+        }}
+      />
+
       <AudioPlayerBar
         currentTrack={currentTrack}
+        playQueue={playQueue}
+        musicState={musicState}
         videoState={videoState}
         presetState={presetState}
-        onPrevTrack={() => handleStepTrack(-1)}
-        onNextTrack={() => handleStepTrack(1)}
+        localPlaybackConfig={effectiveLocalPlayback}
+        layoutResetCounter={layoutResetCounter}
+        onPrevTrack={() => handleStepTrack(-1, false)}
+        onNextTrack={(isAutoAdvance?: boolean) => handleStepTrack(1, Boolean(isAutoAdvance))}
+        onSelectCurrentTrack={(track) => setCurrentTrack(track)}
+        onObsDriverSettingsSaved={() => setObsDriverSyncNonce((n) => n + 1)}
         onFocusTrackInLibrary={handleFocusTrackInLibrary}
         obsAudioMode={obsAudioMode}
         onToggleObsAudioMode={handleToggleObsAudioMode}
@@ -668,17 +1111,54 @@ export const App: React.FC = () => {
         onToggleObsVideoMode={handleToggleObsVideoMode}
         onSetAllObsModes={handleSetAllObsModes}
         obsConnection={obsConnection}
-        selectedObsAudioSourceId={settings.selectedObsAudioSourceId || ''}
+        audioLayers={audioLayers}
+        videoLayers={videoLayers}
+        presetLayers={presetLayers}
+        activeAudioLayerId={activeAudioLayer?.id || 'A01'}
+        activeVideoLayerId={activeVideoLayer?.id || 'V01'}
+        activePresetLayerId={activePresetLayer?.id || 'P01'}
+        liveByLayerId={liveByLayerId}
+        armedObsSourceIds={armedObsSourceIds}
+        onSelectLayerId={handleSelectActiveLayerId}
+        onCreateLayer={(layerType) => {
+          void handleCreateLayer(layerType)
+        }}
+        onOpenLayerManager={(layerType) => setManagingLayerType(layerType)}
+        selectedObsAudioSourceId={activeObsAudioSourceId}
         onSelectObsAudioSourceId={(id) => {
-          void handleUpdateSettings({ selectedObsAudioSourceId: id })
+          if (activeAudioLayer) {
+            const matched = obsConnection.sources.find((s) => s.sourceId === id)
+            void handleUpdateLayer(activeAudioLayer.id, {
+              obsSourceId: id,
+              obsSourceName: matched?.name || ''
+            })
+          } else {
+            void handleUpdateSettings({ selectedObsAudioSourceId: id })
+          }
         }}
-        selectedObsClipSourceId={settings.selectedObsClipSourceId || ''}
+        selectedObsClipSourceId={activeObsClipSourceId}
         onSelectObsClipSourceId={(id) => {
-          void handleUpdateSettings({ selectedObsClipSourceId: id })
+          if (activeVideoLayer) {
+            const matched = obsConnection.sources.find((s) => s.sourceId === id)
+            void handleUpdateLayer(activeVideoLayer.id, {
+              obsSourceId: id,
+              obsSourceName: matched?.name || ''
+            })
+          } else {
+            void handleUpdateSettings({ selectedObsClipSourceId: id })
+          }
         }}
-        selectedObsVideoSourceId={settings.selectedObsVideoSourceId || ''}
+        selectedObsVideoSourceId={activeObsVideoSourceId}
         onSelectObsVideoSourceId={(id) => {
-          void handleUpdateSettings({ selectedObsVideoSourceId: id })
+          if (activePresetLayer) {
+            const matched = obsConnection.sources.find((s) => s.sourceId === id)
+            void handleUpdateLayer(activePresetLayer.id, {
+              obsSourceId: id,
+              obsSourceName: matched?.name || ''
+            })
+          } else {
+            void handleUpdateSettings({ selectedObsVideoSourceId: id })
+          }
         }}
         onNotify={notify}
       />
@@ -704,6 +1184,7 @@ export const App: React.FC = () => {
           settings={settings}
           obsConnection={obsConnection}
           onObsConnectionChange={setObsConnection}
+          onObsDriverSettingsSaved={() => setObsDriverSyncNonce((n) => n + 1)}
           onOpenSetupWizard={() => {
             setShowPreferences(false)
             setShowSetupWizard(true)
@@ -734,6 +1215,56 @@ export const App: React.FC = () => {
           onUpdateSettings={handleUpdateSettings}
           onNotify={notify}
           onClose={() => setShowSetupWizard(false)}
+        />
+      )}
+
+      {showUserGuide && (
+        <UserGuideModal
+          initialSectionId={guideTargetSectionId}
+          onClose={() => {
+            setShowUserGuide(false)
+            setGuideTargetSectionId(null)
+          }}
+        />
+      )}
+
+      {managingLayerType && (
+        <LayerManagerModal
+          layerType={managingLayerType}
+          layers={
+            managingLayerType === 'audio'
+              ? audioLayers
+              : managingLayerType === 'video'
+                ? videoLayers
+                : presetLayers
+          }
+          selectedLayerId={activeLayerIds[managingLayerType]}
+          obsConnection={obsConnection}
+          playlists={
+            managingLayerType === 'audio'
+              ? musicState.playlists.map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  itemCount: p.itemCount
+                }))
+              : managingLayerType === 'video'
+                ? videoState.playlists.map((p) => ({
+                    id: p.id,
+                    name: p.name,
+                    itemCount: p.itemCount
+                  }))
+                : presetState.playlists.map((p) => ({
+                    id: p.id,
+                    name: p.name,
+                    itemCount: p.itemCount
+                  }))
+          }
+          onSelectLayerId={(id) => handleSelectActiveLayerId(managingLayerType, id)}
+          onCreateLayer={(opts) => handleCreateLayer(managingLayerType, opts)}
+          onUpdateLayer={handleUpdateLayer}
+          onDeleteLayer={handleDeleteLayer}
+          onPublishLayer={handlePublishLayer}
+          onClose={() => setManagingLayerType(null)}
         />
       )}
     </div>

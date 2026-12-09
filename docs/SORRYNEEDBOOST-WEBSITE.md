@@ -23,7 +23,7 @@ Modular, ready-to-publish copy tailored to the creative-technology voice and por
 - **Lead Paragraph:**
   > Live music streams shouldn't require duct-taping together desktop players, browser overlays, virtual audio routers, and fragile hotkeys. **Curationist** replaces that patchwork with a single desktop curation studio and a native C++ OBS plugin bundle—keeping your tracks, cover art, video loops, and MilkDrop presets organized locally and synchronized cleanly on air.
 - **CTA Buttons:**
-  - Primary: `Download v1.2.4 (Windows 11 x64)` → `https://github.com/obcache/curationist/releases`
+  - Primary: `Download v1.3.0 (Windows 11 x64)` → `https://github.com/obcache/curationist/releases`
   - Secondary: `View on GitHub` → `https://github.com/obcache/curationist`
 - **Hero Media:** `docs/screenshots/curationist-obs-live.jpg`
   - **Caption:** `Curationist Visualizer and the Universal Control Surface driving Curationist Audio, Video, and Visualizer live inside OBS Studio 33.`
@@ -87,7 +87,7 @@ Classic MilkDrop preset collections often contain subtle syntax quirks that brea
 
 | Spec | Details |
 | :--- | :--- |
-| **Current Release** | v1.2.4 (`Curationist-1.2.4-win11-x64.exe`) |
+| **Current Release** | v1.3.0 (`Curationist-1.3.0-win11-x64.exe`) |
 | **Platform** | Windows 11 64-bit (Build 22000+, x64) |
 | **OBS Compatibility** | OBS Studio 33.0+ (64-bit) + OBS WebSocket v5 |
 | **Audio Formats** | MP3, FLAC, WAV, M4A, AIFF *(+ OGG, OPUS, AAC, WMA in OBS)* |

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Minus, Square, X } from 'lucide-react'
+import { GraduationCap, HelpCircle, Minus, Square, X } from 'lucide-react'
 import pkg from '../../package.json'
 import { BrandLogo } from './BrandLogo'
 import type { WorkspaceMode } from '../types'
@@ -28,6 +28,10 @@ interface TitleBarProps {
   onNewPresetInMilkLab: () => void
   onEditSelectedPresetInMilkLab: () => void
   canEditSelectedPreset?: boolean
+  showUserGuide?: boolean
+  onToggleUserGuide?: () => void
+  tutorialMode?: boolean
+  onToggleTutorialMode?: () => void
 }
 
 export const TitleBar: React.FC<TitleBarProps> = ({
@@ -47,9 +51,13 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   onPublishPresets,
   onNewPresetInMilkLab,
   onEditSelectedPresetInMilkLab,
-  canEditSelectedPreset = false
+  canEditSelectedPreset = false,
+  showUserGuide = false,
+  onToggleUserGuide,
+  tutorialMode = false,
+  onToggleTutorialMode
 }) => {
-  const [openMenu, setOpenMenu] = useState<'file' | 'view' | 'publish' | null>(null)
+  const [openMenu, setOpenMenu] = useState<'file' | 'view' | 'help' | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -81,11 +89,12 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           </span>
         </div>
 
-        <nav className="menubar">
+        <nav className="menubar" data-tutorial-id="titlebar-menubar">
           <div className="menu-item-wrapper">
             <button
               className={`menu-btn ${openMenu === 'file' ? 'active' : ''}`}
               onClick={() => setOpenMenu(openMenu === 'file' ? null : 'file')}
+              data-tutorial-id="titlebar-file-menu"
             >
               File
             </button>
@@ -174,6 +183,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             <button
               className={`menu-btn ${openMenu === 'view' ? 'active' : ''}`}
               onClick={() => setOpenMenu(openMenu === 'view' ? null : 'view')}
+              data-tutorial-id="titlebar-view-menu"
             >
               View
             </button>
@@ -292,6 +302,67 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               </div>
             )}
           </div>
+
+          <div className="menu-item-wrapper">
+            <button
+              className={`menu-btn ${openMenu === 'help' ? 'active' : ''}`}
+              onClick={() => setOpenMenu(openMenu === 'help' ? null : 'help')}
+              data-tutorial-id="titlebar-help-menu"
+            >
+              Help
+            </button>
+            {openMenu === 'help' && (
+              <div className="menu-dropdown">
+                <div className="menu-dropdown-header">Documentation &amp; Learning</div>
+                {onToggleUserGuide && (
+                  <button
+                    className="menu-dropdown-item"
+                    onClick={() => {
+                      setOpenMenu(null)
+                      onToggleUserGuide()
+                    }}
+                  >
+                    <div className="menu-dropdown-item-left">
+                      <span className="menu-check">{showUserGuide ? '✓' : ''}</span>
+                      <span>User Guide &amp; Control Reference...</span>
+                    </div>
+                    <span className="menu-shortcut">F1</span>
+                  </button>
+                )}
+                {onToggleTutorialMode && (
+                  <button
+                    className="menu-dropdown-item"
+                    onClick={() => {
+                      setOpenMenu(null)
+                      onToggleTutorialMode()
+                    }}
+                  >
+                    <div className="menu-dropdown-item-left">
+                      <span className="menu-check">{tutorialMode ? '✓' : ''}</span>
+                      <span>Interactive Hover Tutorial Mode</span>
+                    </div>
+                  </button>
+                )}
+                {onOpenSetupWizard && (
+                  <>
+                    <div className="menu-dropdown-sep" />
+                    <button
+                      className="menu-dropdown-item"
+                      onClick={() => {
+                        setOpenMenu(null)
+                        onOpenSetupWizard()
+                      }}
+                    >
+                      <div className="menu-dropdown-item-left">
+                        <span className="menu-check" />
+                        <span>OBS Setup &amp; Connection Wizard...</span>
+                      </div>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </nav>
       </div>
 
@@ -304,32 +375,79 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               : 'Curationist Visualizer — projectM Preset Validation & Playlist Studio'}
         </span>
         {(musicModified || presetModified) && (
-          <span className="badge modified">Unpublished Draft Changes</span>
+          <span className="badge modified" data-tutorial-id="titlebar-draft-badge">
+            Unpublished Draft Changes
+          </span>
         )}
       </div>
 
       <div className="titlebar-right">
-        <button
-          className="win-btn"
-          onClick={() => window.curationist.minimizeWindow()}
-          title="Minimize"
-        >
-          <Minus size={14} />
-        </button>
-        <button
-          className="win-btn"
-          onClick={() => window.curationist.maximizeWindow()}
-          title="Maximize / Restore"
-        >
-          <Square size={12} />
-        </button>
-        <button
-          className="win-btn close"
-          onClick={() => window.curationist.closeWindow()}
-          title="Close"
-        >
-          <X size={15} />
-        </button>
+        {(onToggleUserGuide || onToggleTutorialMode) && (
+          <>
+            <div className="titlebar-utility-cluster">
+              {onToggleUserGuide && (
+                <button
+                  type="button"
+                  className={`ucs-led-macro-btn ucs-led-utility-btn titlebar-led-btn kind-help ${
+                    showUserGuide ? 'state-active' : 'state-off'
+                  }`}
+                  onClick={onToggleUserGuide}
+                  aria-pressed={showUserGuide}
+                  aria-label="Toggle Comprehensive User Guide"
+                  title="User Guide & Reference (F1) — Open the comprehensive Curationist User Guide, downloadable HTML guide, and hyperlinked glossary"
+                  data-tutorial-id="ucs-master-help"
+                >
+                  <span className="ucs-led-macro-bezel">
+                    <span className="ucs-led-macro-lamp" />
+                  </span>
+                  <HelpCircle size={12.5} strokeWidth={2.2} />
+                </button>
+              )}
+              {onToggleTutorialMode && (
+                <button
+                  type="button"
+                  className={`ucs-led-macro-btn ucs-led-utility-btn titlebar-led-btn kind-tutorial ${
+                    tutorialMode ? 'state-active' : 'state-off'
+                  }`}
+                  onClick={onToggleTutorialMode}
+                  aria-pressed={tutorialMode}
+                  aria-label="Toggle Interactive Hover Tutorial"
+                  title="Interactive Tutorial Bar — Toggle learn-by-doing mode. Hover any control for 2 seconds to reveal its live walkthrough directly above the UCS"
+                  data-tutorial-id="ucs-master-tutorial"
+                >
+                  <span className="ucs-led-macro-bezel">
+                    <span className="ucs-led-macro-lamp" />
+                  </span>
+                  <GraduationCap size={12.5} strokeWidth={2.2} />
+                </button>
+              )}
+            </div>
+            <div className="titlebar-right-sep" />
+          </>
+        )}
+        <div className="titlebar-win-controls" data-tutorial-id="titlebar-window-controls">
+          <button
+            className="win-btn"
+            onClick={() => window.curationist.minimizeWindow()}
+            title="Minimize"
+          >
+            <Minus size={14} />
+          </button>
+          <button
+            className="win-btn"
+            onClick={() => window.curationist.maximizeWindow()}
+            title="Maximize / Restore"
+          >
+            <Square size={12} />
+          </button>
+          <button
+            className="win-btn close"
+            onClick={() => window.curationist.closeWindow()}
+            title="Close"
+          >
+            <X size={15} />
+          </button>
+        </div>
       </div>
     </header>
   )

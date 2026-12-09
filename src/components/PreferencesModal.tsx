@@ -25,6 +25,7 @@ interface PreferencesModalProps {
   settings: AppSettings
   obsConnection: ObsConnectionState
   onObsConnectionChange: (next: ObsConnectionState) => void
+  onObsDriverSettingsSaved?: () => void
   onOpenSetupWizard?: () => void
   onNotify: (msg: string) => void
   onClose: () => void
@@ -35,6 +36,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   settings,
   obsConnection,
   onObsConnectionChange,
+  onObsDriverSettingsSaved,
   onOpenSetupWizard,
   onNotify,
   onClose,
@@ -48,7 +50,21 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     selectedObsClipSourceId: settings.selectedObsClipSourceId || '',
     selectedObsVideoSourceId: settings.selectedObsVideoSourceId || '',
     obsPersistentConnect: settings.obsPersistentConnect !== false,
-    showSetupWizardOnStartup: settings.showSetupWizardOnStartup !== false
+    showSetupWizardOnStartup: settings.showSetupWizardOnStartup !== false,
+    useObsDriverSettingsForLocalPreview: Boolean(settings.useObsDriverSettingsForLocalPreview),
+    localAudioCrossfadeSec: settings.localAudioCrossfadeSec ?? 0,
+    localAudioLoop: settings.localAudioLoop !== false,
+    localAudioShuffle: Boolean(settings.localAudioShuffle),
+    localVideoCrossfadeSec: settings.localVideoCrossfadeSec ?? 0,
+    localVideoLoop: settings.localVideoLoop !== false,
+    localVideoShuffle: Boolean(settings.localVideoShuffle),
+    localVideoAdvanceOnSongChange: Boolean(settings.localVideoAdvanceOnSongChange),
+    localPresetAutoAdvance: settings.localPresetAutoAdvance !== false,
+    localPresetIntervalSec: settings.localPresetIntervalSec ?? 15,
+    localPresetTransitionMs: settings.localPresetTransitionMs ?? 2500,
+    localPresetLoop: settings.localPresetLoop !== false,
+    localPresetShuffle: Boolean(settings.localPresetShuffle),
+    localPresetAdvanceOnSongChange: Boolean(settings.localPresetAdvanceOnSongChange)
   })
   const [saving, setSaving] = useState(false)
   const [obsBusy, setObsBusy] = useState(false)
@@ -243,12 +259,24 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   const videoSources = obsConnection.sources.filter((s) => s.kind === 'video')
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && e.currentTarget.dataset.backdropDown === '1') {
+          onClose()
+        }
+        e.currentTarget.dataset.backdropDown = '0'
+      }}
+    >
       <form
         className="modal-window"
         style={{ width: 760 }}
         onClick={(e) => e.stopPropagation()}
         onSubmit={handleSubmit}
+        data-tutorial-id="preferences-modal"
       >
         <div className="modal-header">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
@@ -620,6 +648,468 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
           </div>
 
           {/* ================================================================ */}
+          {/* LOCAL PREVIEW PLAYBACK SETTINGS (MIRROR OBS DRIVERS OR OVERRIDE) */}
+          {/* ================================================================ */}
+          <div
+            style={{
+              borderBottom: '1px solid #3c3c3c',
+              paddingBottom: 6,
+              marginTop: 6,
+              fontWeight: 700,
+              color: '#ffffff',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10
+            }}
+          >
+            <span>Local Preview Playback Settings (Audio, Video &amp; Visualizer)</span>
+            <span style={{ fontSize: 10.5, fontWeight: 500, color: '#8b949e' }}>
+              Applies when LIVE is OFF
+            </span>
+          </div>
+
+          <div
+            style={{
+              padding: '8px 12px',
+              background: form.useObsDriverSettingsForLocalPreview
+                ? 'rgba(0, 240, 181, 0.08)'
+                : '#181a20',
+              border: `1px solid ${
+                form.useObsDriverSettingsForLocalPreview
+                  ? 'rgba(0, 240, 181, 0.38)'
+                  : '#303440'
+              }`,
+              borderRadius: 4,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 4
+            }}
+          >
+            <label className="checkbox-row" style={{ fontWeight: 600, color: '#f3f4f6' }}>
+              <input
+                type="checkbox"
+                className="subtle-checkbox"
+                checked={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                onChange={(e) =>
+                  setForm({ ...form, useObsDriverSettingsForLocalPreview: e.target.checked })
+                }
+              />
+              <span>Use OBS driver settings for local preview</span>
+            </label>
+            <div style={{ fontSize: 10.5, color: '#8b949e', paddingLeft: 20 }}>
+              When checked, local Audio, Video, and Visualizer previews automatically follow the
+              live crossfade, loop, shuffle, and transition settings from your connected OBS
+              drivers (local overrides below are dimmed).
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+              opacity: form.useObsDriverSettingsForLocalPreview ? 0.42 : 1,
+              pointerEvents: form.useObsDriverSettingsForLocalPreview ? 'none' : 'auto',
+              transition: 'opacity 0.16s ease'
+            }}
+            aria-disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+          >
+            {/* Local Audio Driver Settings */}
+            <div
+              style={{
+                padding: '9px 12px',
+                background: '#1a1b1f',
+                border: '1px solid #343740',
+                borderLeft: '3px solid #38bdf8',
+                borderRadius: 4,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8
+                }}
+              >
+                <strong style={{ fontSize: 11.5, color: '#38bdf8' }}>
+                  Audio Driver — Local Preview
+                </strong>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      className="subtle-checkbox"
+                      disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                      checked={form.localAudioLoop !== false}
+                      onChange={(e) =>
+                        setForm({ ...form, localAudioLoop: e.target.checked })
+                      }
+                    />
+                    <span>Loop Queue</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      className="subtle-checkbox"
+                      disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                      checked={Boolean(form.localAudioShuffle)}
+                      onChange={(e) =>
+                        setForm({ ...form, localAudioShuffle: e.target.checked })
+                      }
+                    />
+                    <span>Shuffle Queue</span>
+                  </label>
+                </div>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8
+                  }}
+                >
+                  <span className="form-label" style={{ marginBottom: 0 }}>
+                    Crossfade / Auto-Fade Time (-15s to +15s):
+                  </span>
+                  <span
+                    style={{
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: 10.5,
+                      color:
+                        (form.localAudioCrossfadeSec || 0) > 0
+                          ? '#4ec9b0'
+                          : (form.localAudioCrossfadeSec || 0) < 0
+                            ? '#e2c08d'
+                            : '#8b949e'
+                    }}
+                  >
+                    {(form.localAudioCrossfadeSec || 0) === 0
+                      ? '0s — Standard Advancement'
+                      : (form.localAudioCrossfadeSec || 0) > 0
+                        ? `+${form.localAudioCrossfadeSec}s — Overlap Crossfade`
+                        : `${form.localAudioCrossfadeSec}s — Fade Out → Fade In`}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <span style={{ fontSize: 10, color: '#8b949e', fontFamily: 'var(--font-mono)' }}>
+                    -15s
+                  </span>
+                  <input
+                    type="range"
+                    className="shuttle-slider"
+                    style={
+                      {
+                        flex: 1,
+                        '--slider-pct': `${((((form.localAudioCrossfadeSec || 0) + 15) / 30) * 100).toFixed(1)}%`
+                      } as React.CSSProperties
+                    }
+                    min={-15}
+                    max={15}
+                    step={1}
+                    disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                    value={form.localAudioCrossfadeSec || 0}
+                    onChange={(e) =>
+                      setForm({ ...form, localAudioCrossfadeSec: Number(e.target.value) })
+                    }
+                  />
+                  <span style={{ fontSize: 10, color: '#8b949e', fontFamily: 'var(--font-mono)' }}>
+                    +15s
+                  </span>
+                  <input
+                    type="number"
+                    className="vscode-input"
+                    style={{ width: 58, textAlign: 'center', padding: '2px 6px' }}
+                    min={-15}
+                    max={15}
+                    step={1}
+                    disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                    value={form.localAudioCrossfadeSec || 0}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        localAudioCrossfadeSec: Math.max(
+                          -15,
+                          Math.min(15, Math.round(Number(e.target.value) || 0))
+                        )
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Local Video Driver Settings */}
+            <div
+              style={{
+                padding: '9px 12px',
+                background: '#1a1b1f',
+                border: '1px solid #343740',
+                borderLeft: '3px solid #00cc00',
+                borderRadius: 4,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap'
+                }}
+              >
+                <strong style={{ fontSize: 11.5, color: '#00cc00' }}>
+                  Video Driver — Local Preview
+                </strong>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      className="subtle-checkbox"
+                      disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                      checked={form.localVideoLoop !== false}
+                      onChange={(e) =>
+                        setForm({ ...form, localVideoLoop: e.target.checked })
+                      }
+                    />
+                    <span>Loop Queue</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      className="subtle-checkbox"
+                      disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                      checked={Boolean(form.localVideoShuffle)}
+                      onChange={(e) =>
+                        setForm({ ...form, localVideoShuffle: e.target.checked })
+                      }
+                    />
+                    <span>Shuffle Queue</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      className="subtle-checkbox"
+                      disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                      checked={Boolean(form.localVideoAdvanceOnSongChange)}
+                      onChange={(e) =>
+                        setForm({ ...form, localVideoAdvanceOnSongChange: e.target.checked })
+                      }
+                    />
+                    <span>Advance on Song Change</span>
+                  </label>
+                </div>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8
+                  }}
+                >
+                  <span className="form-label" style={{ marginBottom: 0 }}>
+                    Video Crossfade / Auto-Fade (-15s to +15s):
+                  </span>
+                  <span
+                    style={{
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: 10.5,
+                      color:
+                        (form.localVideoCrossfadeSec || 0) > 0
+                          ? '#4ec9b0'
+                          : (form.localVideoCrossfadeSec || 0) < 0
+                            ? '#e2c08d'
+                            : '#8b949e'
+                    }}
+                  >
+                    {(form.localVideoCrossfadeSec || 0) === 0
+                      ? '0s — Standard Cut'
+                      : (form.localVideoCrossfadeSec || 0) > 0
+                        ? `+${form.localVideoCrossfadeSec}s — Overlap Cross-Dissolve`
+                        : `${form.localVideoCrossfadeSec}s — Fade Out → Fade In`}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <span style={{ fontSize: 10, color: '#8b949e', fontFamily: 'var(--font-mono)' }}>
+                    -15s
+                  </span>
+                  <input
+                    type="range"
+                    className="shuttle-slider"
+                    style={
+                      {
+                        flex: 1,
+                        '--slider-pct': `${((((form.localVideoCrossfadeSec || 0) + 15) / 30) * 100).toFixed(1)}%`
+                      } as React.CSSProperties
+                    }
+                    min={-15}
+                    max={15}
+                    step={1}
+                    disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                    value={form.localVideoCrossfadeSec || 0}
+                    onChange={(e) =>
+                      setForm({ ...form, localVideoCrossfadeSec: Number(e.target.value) })
+                    }
+                  />
+                  <span style={{ fontSize: 10, color: '#8b949e', fontFamily: 'var(--font-mono)' }}>
+                    +15s
+                  </span>
+                  <input
+                    type="number"
+                    className="vscode-input"
+                    style={{ width: 58, textAlign: 'center', padding: '2px 6px' }}
+                    min={-15}
+                    max={15}
+                    step={1}
+                    disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                    value={form.localVideoCrossfadeSec || 0}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        localVideoCrossfadeSec: Math.max(
+                          -15,
+                          Math.min(15, Math.round(Number(e.target.value) || 0))
+                        )
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Local Visualizer Driver Settings */}
+            <div
+              style={{
+                padding: '9px 12px',
+                background: '#1a1b1f',
+                border: '1px solid #343740',
+                borderLeft: '3px solid #a855f7',
+                borderRadius: 4,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap'
+                }}
+              >
+                <strong style={{ fontSize: 11.5, color: '#c084fc' }}>
+                  Visualizer Driver — Local Preview
+                </strong>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      className="subtle-checkbox"
+                      disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                      checked={form.localPresetAutoAdvance !== false}
+                      onChange={(e) =>
+                        setForm({ ...form, localPresetAutoAdvance: e.target.checked })
+                      }
+                    />
+                    <span>Auto-Advance</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      className="subtle-checkbox"
+                      disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                      checked={form.localPresetLoop !== false}
+                      onChange={(e) =>
+                        setForm({ ...form, localPresetLoop: e.target.checked })
+                      }
+                    />
+                    <span>Loop</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      className="subtle-checkbox"
+                      disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                      checked={Boolean(form.localPresetShuffle)}
+                      onChange={(e) =>
+                        setForm({ ...form, localPresetShuffle: e.target.checked })
+                      }
+                    />
+                    <span>Shuffle</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      className="subtle-checkbox"
+                      disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                      checked={Boolean(form.localPresetAdvanceOnSongChange)}
+                      onChange={(e) =>
+                        setForm({ ...form, localPresetAdvanceOnSongChange: e.target.checked })
+                      }
+                    />
+                    <span>Advance on Song Change</span>
+                  </label>
+                </div>
+              </div>
+              <div className="form-grid">
+                <div className="form-field">
+                  <label className="form-label">Auto-Advance Interval (sec)</label>
+                  <input
+                    type="number"
+                    className="vscode-input"
+                    min={3}
+                    max={300}
+                    disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                    value={form.localPresetIntervalSec ?? 15}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        localPresetIntervalSec: Math.max(
+                          3,
+                          Math.min(300, Math.round(Number(e.target.value) || 15))
+                        )
+                      })
+                    }
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="form-label">Soft-Cut Transition (ms)</label>
+                  <input
+                    type="number"
+                    className="vscode-input"
+                    min={0}
+                    max={30000}
+                    disabled={Boolean(form.useObsDriverSettingsForLocalPreview)}
+                    value={form.localPresetTransitionMs ?? 2500}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        localPresetTransitionMs: Math.max(
+                          0,
+                          Math.min(30000, Math.round(Number(e.target.value) || 0))
+                        )
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* ================================================================ */}
           {/* MANAGED MEDIA STORAGE & LEGACY PUBLISH TARGETS                   */}
           {/* ================================================================ */}
           <div
@@ -903,6 +1393,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
           }
           onClose={() => setShowAudioSourceModal(false)}
           onNotify={onNotify}
+          onSaved={onObsDriverSettingsSaved}
         />
       )}
 
@@ -915,6 +1406,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
           }
           onClose={() => setShowClipSourceModal(false)}
           onNotify={onNotify}
+          onSaved={onObsDriverSettingsSaved}
         />
       )}
 
@@ -927,6 +1419,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
           }
           onClose={() => setShowVideoSourceModal(false)}
           onNotify={onNotify}
+          onSaved={onObsDriverSettingsSaved}
         />
       )}
     </div>

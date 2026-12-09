@@ -2,6 +2,9 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type {
   AppSettings,
   ImportBatchResult,
+  LayerInstance,
+  LayerPublishResult,
+  LayerType,
   LogEntry,
   LogLevel,
   LogsSnapshot,
@@ -12,6 +15,7 @@ import type {
   ObsAudioSettings,
   ObsConnectionState,
   ObsControlPayload,
+  ObsMasterTransportMode,
   ObsPluginInstallResult,
   ObsPluginStatus,
   ObsQueue,
@@ -312,12 +316,29 @@ const api = {
     ipcRenderer.invoke('obs:getSourceQueue', sourceId) as Promise<ObsQueue>,
   controlObsSource: (control: ObsControlPayload) =>
     ipcRenderer.invoke('obs:controlSource', control) as Promise<ObsStatus>,
+  executeObsMasterTransport: (
+    mode: ObsMasterTransportMode,
+    explicitSourceIds?: {
+      audioSourceId?: string
+      clipSourceId?: string
+      videoSourceId?: string
+      audioSourceIds?: string[]
+      clipSourceIds?: string[]
+      videoSourceIds?: string[]
+    }
+  ) =>
+    ipcRenderer.invoke('obs:masterTransport', mode, explicitSourceIds) as Promise<{
+      ok: boolean
+      mode: ObsMasterTransportMode
+      message: string
+    }>,
   setObsPlaybackModes: (
     sourceId: string,
     loop: boolean,
     shuffle: boolean,
     advanceOnSongChange?: boolean,
-    crossfadeSec?: number
+    crossfadeSec?: number,
+    autoAdvance?: boolean
   ) =>
     ipcRenderer.invoke(
       'obs:setPlaybackModes',
@@ -325,7 +346,8 @@ const api = {
       loop,
       shuffle,
       advanceOnSongChange,
-      crossfadeSec
+      crossfadeSec,
+      autoAdvance
     ) as Promise<ObsStatus>,
   setObsPresetTiming: (
     sourceId: string,
@@ -465,7 +487,42 @@ const api = {
       itemCount: number
       publishedSources: number
       state: VideoWorkspaceState
-    }>
+    }>,
+  saveUserGuideHtml: (htmlContent: string, defaultFilename?: string) =>
+    ipcRenderer.invoke('userGuide:saveHtml', htmlContent, defaultFilename) as Promise<{
+      saved: boolean
+      filePath: string | null
+    }>,
+  // Multi-Instance Compositing Layer Registry
+  getLayerInstances: (layerType?: LayerType) =>
+    ipcRenderer.invoke('layers:list', layerType) as Promise<LayerInstance[]>,
+  createLayerInstance: (
+    layerType: LayerType,
+    options?: {
+      name?: string
+      obsSourceId?: string
+      obsSourceName?: string
+      stagedPlaylistId?: string | null
+    }
+  ) =>
+    ipcRenderer.invoke('layers:create', layerType, options) as Promise<{
+      created: LayerInstance
+      layers: LayerInstance[]
+    }>,
+  updateLayerInstance: (
+    layerId: string,
+    patch: {
+      name?: string
+      obsSourceId?: string
+      obsSourceName?: string
+      stagedPlaylistId?: string | null
+      isModified?: boolean
+    }
+  ) => ipcRenderer.invoke('layers:update', layerId, patch) as Promise<LayerInstance[]>,
+  deleteLayerInstance: (layerId: string) =>
+    ipcRenderer.invoke('layers:delete', layerId) as Promise<LayerInstance[]>,
+  publishLayerInstance: (layerId: string) =>
+    ipcRenderer.invoke('layers:publish', layerId) as Promise<LayerPublishResult>
 }
 
 contextBridge.exposeInMainWorld('curationist', api)

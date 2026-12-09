@@ -25,6 +25,7 @@ import type {
   ObsCapabilities,
   ObsConnectionState,
   ObsControlPayload,
+  ObsMasterTransportMode,
   ObsPluginInstallResult,
   ObsPluginStatus,
   ObsQueue,
@@ -112,10 +113,12 @@ async function atomicWrite(filePath: string, content: string | Uint8Array): Prom
   }
 }
 
-export function getMilkyWayPublishedRoot(): string {
+export function getCurationistPublishedRoot(): string {
   const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
-  return path.join(appData, 'milkyWay', 'published')
+  return path.join(appData, 'Curationist', 'published')
 }
+
+export const getMilkyWayPublishedRoot = getCurationistPublishedRoot
 
 function resolveObsPluginPayloadRoot(): string {
   const candidates = [
@@ -124,7 +127,10 @@ function resolveObsPluginPayloadRoot(): string {
     path.join(process.cwd(), 'vendor', 'obs-plugin')
   ]
   for (const candidate of candidates) {
-    if (fs.existsSync(path.join(candidate, 'milkyway-install.json'))) {
+    if (
+      fs.existsSync(path.join(candidate, 'curationist-install.json')) ||
+      fs.existsSync(path.join(candidate, 'milkyway-install.json'))
+    ) {
       return candidate
     }
   }
@@ -358,12 +364,16 @@ class ObsService {
   private publishQueues = new Map<string, Promise<unknown>>()
   private audioAssetMemo = new Map<string, { asset: string; artwork?: string }>()
   private initializedDefaultSourceIds = new Set<string>()
+  private masterSequenceEpoch = 0
+  private savedAudioVolumeBySource = new Map<string, number>()
+  private fadeFilterReadySources = new Set<string>()
 
   constructor() {
     this.socket.onClose(() => {
       this.sessionId = null
       this.capabilities = null
       this.discoveredSources = []
+      this.fadeFilterReadySources.clear()
       logEvent('warn', 'OBS', 'OBS WebSocket connection closed')
     })
   }
@@ -457,14 +467,31 @@ class ObsService {
     }
 
     const executeVendor = async (data: Record<string, string | number | boolean>) => {
-      const rawResponse = await this.socket.call('CallVendorRequest', {
-        vendorName: 'milkyWay',
-        requestType,
-        requestData: data
-      })
-      return rawResponse && typeof rawResponse === 'object' && 'responseData' in rawResponse
-        ? rawResponse.responseData
-        : rawResponse
+      try {
+        const rawResponse = await this.socket.call('CallVendorRequest', {
+          vendorName: 'Curationist',
+          requestType,
+          requestData: data
+        })
+        return rawResponse && typeof rawResponse === 'object' && 'responseData' in rawResponse
+          ? rawResponse.responseData
+          : rawResponse
+      } catch (err: any) {
+        // Fallback to legacy vendor name if an older pre-1.3.9 OBS plugin is still loaded
+        if (err?.code === 602 || String(err?.message || '').toLowerCase().includes('vendor')) {
+          const fallbackResponse = await this.socket.call('CallVendorRequest', {
+            vendorName: 'milkyWay',
+            requestType,
+            requestData: data
+          })
+          return fallbackResponse &&
+            typeof fallbackResponse === 'object' &&
+            'responseData' in fallbackResponse
+            ? fallbackResponse.responseData
+            : fallbackResponse
+        }
+        throw err
+      }
     }
 
     let responseData = await executeVendor(payload)
@@ -542,7 +569,7 @@ class ObsService {
     logEvent(
       'info',
       'OBS',
-      `Connected to OBS WebSocket (${targetEndpoint}) — discovered ${this.discoveredSources.length} milkyWay source(s)`
+      `Connected to OBS WebSocket (${targetEndpoint}) — discovered ${this.discoveredSources.length} Curationist source(s)`
     )
 
     return this.getConnectionState()
@@ -759,25 +786,34 @@ class ObsService {
       .then(async () => {
         let before = await this.getSourceStatus(sourceId)
 
-        // If user clicks Play/Next/Restart on the shuttle and the OBS source has no queued items yet
-        // (or finished a non-looping queue), re-activate the existing published queue snapshot or publish the active playlist.
+        // If user clicks Play/Next/Restart on the shuttle and the OBS source has no playable/remembered items yet,
+        // re-activate the existing published queue snapshot or publish the active playlist.
         if (
           (control.action === 'play' || control.action === 'next' || control.action === 'restart') &&
           !before.activeMediaId &&
           before.remaining === 0
         ) {
-          const rearmed = await this.rearmExistingQueueSnapshotOnDisk(sourceId, before.kind)
-          if (rearmed) {
+          let isAlreadyPlayable = false
+          try {
+            const q = await this.getSourceQueue(sourceId)
+            isAlreadyPlayable = Boolean(q.playable || q.stopped)
+          } catch {
+            isAlreadyPlayable = false
+          }
+          if (!isAlreadyPlayable) {
+            const rearmed = await this.rearmExistingQueueSnapshotOnDisk(sourceId, before.kind)
+            if (rearmed) {
+              return await this.activateIndexZeroOnObs(sourceId)
+            }
+            if (before.kind === 'video') {
+              await this.publishVideoQueueToObs({ sourceId })
+            } else if (before.kind === 'clip') {
+              await this.publishClipQueueToObs({ sourceId })
+            } else {
+              await this.publishAudioQueueToObs({ sourceId })
+            }
             return await this.activateIndexZeroOnObs(sourceId)
           }
-          if (before.kind === 'video') {
-            await this.publishVideoQueueToObs({ sourceId })
-          } else if (before.kind === 'clip') {
-            await this.publishClipQueueToObs({ sourceId })
-          } else {
-            await this.publishAudioQueueToObs({ sourceId })
-          }
-          return await this.activateIndexZeroOnObs(sourceId)
         }
 
         if (control.action === 'seek') {
@@ -827,7 +863,8 @@ class ObsService {
     loop: boolean,
     shuffle: boolean,
     advanceOnSongChange?: boolean,
-    crossfadeSec?: number
+    crossfadeSec?: number,
+    autoAdvance?: boolean
   ): Promise<ObsStatus> {
     const payload: Record<string, string | number | boolean> = {
       sourceId,
@@ -839,6 +876,9 @@ class ObsService {
     }
     if (crossfadeSec !== undefined) {
       payload.crossfadeSec = Math.max(-15, Math.min(15, Math.round(Number(crossfadeSec) || 0)))
+    }
+    if (autoAdvance !== undefined) {
+      payload.autoAdvance = Boolean(autoAdvance)
     }
     const reply = await this.vendor('SetPlaybackModes', payload)
     return this.normalizeStatus(reply.status)
@@ -949,6 +989,445 @@ class ObsService {
       name: String(d.name || ''),
       type: d.type === 'scene' ? 'scene' : 'source'
     }))
+  }
+
+  // ==========================================================================
+  // Master UCS Transport & Sequenced Fade-In / Fade-Out Orchestration
+  // ==========================================================================
+
+  private static readonly MASTER_FADE_FILTER_NAME = '__curationist_master_fade__'
+
+  private async ensureSourceFadeFilter(sourceId: string, initialOpacity: number): Promise<void> {
+    if (!this.sessionId || !sourceId) return
+    const clamped = Math.max(0, Math.min(1, Number(initialOpacity) || 0))
+    if (!this.fadeFilterReadySources.has(sourceId)) {
+      try {
+        const listReply = await this.socket.call('GetSourceFilterList', {
+          sourceUuid: sourceId
+        })
+        const filters = Array.isArray(listReply?.filters) ? listReply.filters : []
+        const exists = filters.some(
+          (f: any) => f?.filterName === ObsService.MASTER_FADE_FILTER_NAME
+        )
+        if (!exists) {
+          await this.socket.call('CreateSourceFilter', {
+            sourceUuid: sourceId,
+            filterName: ObsService.MASTER_FADE_FILTER_NAME,
+            filterKind: 'color_filter_v2',
+            filterSettings: { opacity: clamped }
+          })
+        }
+        this.fadeFilterReadySources.add(sourceId)
+      } catch {
+        // Fallback if filter already exists or source does not support video filters
+      }
+    }
+    try {
+      await this.socket.call('SetSourceFilterSettings', {
+        sourceUuid: sourceId,
+        filterName: ObsService.MASTER_FADE_FILTER_NAME,
+        filterSettings: { opacity: clamped },
+        overlay: true
+      })
+      await this.socket.call('SetSourceFilterEnabled', {
+        sourceUuid: sourceId,
+        filterName: ObsService.MASTER_FADE_FILTER_NAME,
+        filterEnabled: true
+      })
+    } catch {
+      // ignore
+    }
+  }
+
+  private async setSourceFadeOpacity(
+    sourceId: string,
+    opacity: number,
+    disableWhenFull = false
+  ): Promise<void> {
+    if (!this.sessionId || !sourceId) return
+    const clamped = Math.max(0, Math.min(1, Number(opacity) || 0))
+    await this.ensureSourceFadeFilter(sourceId, clamped)
+    if (disableWhenFull && clamped >= 0.999) {
+      try {
+        await this.socket.call('SetSourceFilterEnabled', {
+          sourceUuid: sourceId,
+          filterName: ObsService.MASTER_FADE_FILTER_NAME,
+          filterEnabled: false
+        })
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private async getBaselineAudioVolumeMul(audioSourceId: string): Promise<number> {
+    if (!this.sessionId || !audioSourceId) return 1.0
+    try {
+      const reply = await this.socket.call('GetInputVolume', {
+        inputUuid: audioSourceId
+      })
+      const mul = Number(reply?.inputVolumeMul)
+      if (Number.isFinite(mul) && mul > 0.05) {
+        this.savedAudioVolumeBySource.set(audioSourceId, mul)
+        return mul
+      }
+    } catch {
+      // ignore
+    }
+    return this.savedAudioVolumeBySource.get(audioSourceId) ?? 1.0
+  }
+
+  private async setAudioVolumeMul(audioSourceId: string, volumeMul: number): Promise<void> {
+    if (!this.sessionId || !audioSourceId) return
+    const clamped = Math.max(0, Math.min(1, Number(volumeMul) || 0))
+    try {
+      await this.socket.call('SetInputVolume', {
+        inputUuid: audioSourceId,
+        inputVolumeMul: clamped
+      })
+    } catch {
+      // ignore
+    }
+  }
+
+  async executeMasterTransport(
+    mode: ObsMasterTransportMode,
+    explicitSourceIds?: {
+      audioSourceId?: string
+      clipSourceId?: string
+      videoSourceId?: string
+      audioSourceIds?: string[]
+      clipSourceIds?: string[]
+      videoSourceIds?: string[]
+    }
+  ): Promise<{ ok: boolean; mode: ObsMasterTransportMode; message: string }> {
+    const myEpoch = ++this.masterSequenceEpoch
+
+    if (!this.sessionId) {
+      const settings = getSettings()
+      await this.connect(
+        settings.obsWebsocketUrl || 'ws://127.0.0.1:4455',
+        settings.obsWebsocketPassword || ''
+      )
+    }
+
+    if (this.discoveredSources.length === 0) {
+      await this.refreshSources().catch(() => {})
+    }
+
+    const resolveIds = (
+      kind: 'audio' | 'clip' | 'video',
+      explicitList?: string[],
+      explicitSingle?: string
+    ): string[] => {
+      const unique = new Set<string>()
+      if (explicitList && explicitList.length > 0) {
+        for (const raw of explicitList) {
+          const resolved = this.resolveTargetSourceId(kind, raw)
+          if (resolved) unique.add(resolved)
+        }
+      }
+      if (unique.size === 0) {
+        const single = this.resolveTargetSourceId(kind, explicitSingle)
+        if (single) unique.add(single)
+      }
+      return Array.from(unique)
+    }
+
+    const audioIds = resolveIds('audio', explicitSourceIds?.audioSourceIds, explicitSourceIds?.audioSourceId)
+    const clipIds = resolveIds('clip', explicitSourceIds?.clipSourceIds, explicitSourceIds?.clipSourceId)
+    const videoIds = resolveIds('video', explicitSourceIds?.videoSourceIds, explicitSourceIds?.videoSourceId)
+
+    if (audioIds.length === 0 && clipIds.length === 0 && videoIds.length === 0) {
+      throw new Error(
+        'No Curationist OBS sources detected. Add Curationist Audio, Video, and Visualizer sources in OBS.'
+      )
+    }
+
+    // Helper to restore autoAdvance = true on Curationist Audio if it was previously suppressed for Stop-All
+    const ensureAudioAutoAdvanceEnabled = async (id: string) => {
+      try {
+        const st = await this.getSourceStatus(id)
+        if (!st.autoAdvance) {
+          await this.setPlaybackModes(id, st.loop, st.shuffle, undefined, undefined, true)
+        }
+      } catch {
+        // ignore if source unavailable
+      }
+    }
+
+    if (mode === 'play_all') {
+      await Promise.all(audioIds.map((id) => ensureAudioAutoAdvanceEnabled(id)))
+      const baseVols = new Map<string, number>()
+      await Promise.all(
+        audioIds.map(async (id) => {
+          baseVols.set(id, await this.getBaselineAudioVolumeMul(id))
+        })
+      )
+      await Promise.all([
+        ...clipIds.map((id) => this.setSourceFadeOpacity(id, 1.0, true)),
+        ...videoIds.map((id) => this.setSourceFadeOpacity(id, 1.0, true)),
+        ...audioIds.map((id) =>
+          Promise.all([
+            this.setAudioVolumeMul(id, baseVols.get(id) ?? 1.0),
+            this.setSourceFadeOpacity(id, 1.0, true)
+          ])
+        )
+      ])
+      await Promise.all([
+        ...clipIds.map((id) => this.controlSource({ sourceId: id, action: 'play' }).catch(() => {})),
+        ...audioIds.map((id) => this.controlSource({ sourceId: id, action: 'play' }).catch(() => {})),
+        ...videoIds.map((id) => this.controlSource({ sourceId: id, action: 'play' }).catch(() => {}))
+      ])
+      const total = audioIds.length + clipIds.length + videoIds.length
+      logEvent('info', 'OBS', `Master Play All — Started ${total} OBS layer source(s)`)
+      return {
+        ok: true,
+        mode,
+        message: `Master Play All — Playing ${total} OBS layer source(s)`
+      }
+    }
+
+    if (mode === 'fade_in_all') {
+      await Promise.all(audioIds.map((id) => ensureAudioAutoAdvanceEnabled(id)))
+      const baseVols = new Map<string, number>()
+      await Promise.all(
+        audioIds.map(async (id) => {
+          baseVols.set(id, await this.getBaselineAudioVolumeMul(id))
+        })
+      )
+
+      // Pre-stage all layers to 0% AND reset currently queued media to position zero (stop remembers queued item)
+      await Promise.all([
+        ...clipIds.map((id) =>
+          Promise.all([
+            this.ensureSourceFadeFilter(id, 0.0),
+            this.controlSource({ sourceId: id, action: 'stop' }).catch(() => {})
+          ])
+        ),
+        ...videoIds.map((id) =>
+          Promise.all([
+            this.ensureSourceFadeFilter(id, 0.0),
+            this.controlSource({ sourceId: id, action: 'stop' }).catch(() => {}),
+            this.getVideoSettings(id)
+              .then((vs) => this.setVideoSettings({ ...vs, transitionMs: 3000 }))
+              .catch(() => {})
+          ])
+        ),
+        ...audioIds.map((id) =>
+          Promise.all([
+            this.setAudioVolumeMul(id, 0.0),
+            this.ensureSourceFadeFilter(id, 0.0),
+            this.controlSource({ sourceId: id, action: 'stop' }).catch(() => {})
+          ])
+        )
+      ])
+
+      if (this.masterSequenceEpoch !== myEpoch) {
+        return { ok: false, mode, message: 'Master fade-in sequence superseded' }
+      }
+
+      // t = 0.0s: Start Video layer playback & fade in over 3.0s (0.0s -> 3.0s)
+      await Promise.all(
+        clipIds.map((id) => this.controlSource({ sourceId: id, action: 'play' }).catch(() => {}))
+      )
+
+      const startMs = Date.now()
+      let audioStarted = false
+      let presetStarted = false
+
+      while (this.masterSequenceEpoch === myEpoch) {
+        const elapsed = Date.now() - startMs
+        const tasks: Promise<unknown>[] = []
+
+        if (clipIds.length > 0 && elapsed <= 3150) {
+          const vAlpha = Math.min(1.0, Math.max(0.0, elapsed / 3000))
+          for (const id of clipIds) {
+            tasks.push(this.setSourceFadeOpacity(id, vAlpha, vAlpha >= 1.0))
+          }
+        }
+
+        if (audioIds.length > 0 && elapsed >= 1500) {
+          if (!audioStarted) {
+            audioStarted = true
+            for (const id of audioIds) {
+              void this.controlSource({ sourceId: id, action: 'play' }).catch(() => {})
+            }
+          }
+          if (elapsed <= 3150) {
+            const aAlpha = Math.min(1.0, Math.max(0.0, (elapsed - 1500) / 1500))
+            for (const id of audioIds) {
+              tasks.push(this.setAudioVolumeMul(id, (baseVols.get(id) ?? 1.0) * aAlpha))
+              tasks.push(this.setSourceFadeOpacity(id, aAlpha, aAlpha >= 1.0))
+            }
+          }
+        }
+
+        if (videoIds.length > 0 && elapsed >= 3000) {
+          if (!presetStarted) {
+            presetStarted = true
+            for (const id of videoIds) {
+              void this.controlSource({ sourceId: id, action: 'play' }).catch(() => {})
+            }
+          }
+          const pAlpha = Math.min(1.0, Math.max(0.0, (elapsed - 3000) / 3000))
+          for (const id of videoIds) {
+            tasks.push(this.setSourceFadeOpacity(id, pAlpha, pAlpha >= 1.0))
+          }
+        }
+
+        await Promise.all(tasks)
+        if (elapsed >= 6000) break
+        await delay(75)
+      }
+
+      if (this.masterSequenceEpoch === myEpoch) {
+        await Promise.all([
+          ...clipIds.map((id) => this.setSourceFadeOpacity(id, 1.0, true)),
+          ...videoIds.map((id) => this.setSourceFadeOpacity(id, 1.0, true)),
+          ...audioIds.map((id) =>
+            Promise.all([
+              this.setAudioVolumeMul(id, baseVols.get(id) ?? 1.0),
+              this.setSourceFadeOpacity(id, 1.0, true)
+            ])
+          )
+        ])
+        logEvent(
+          'info',
+          'OBS',
+          'Master Sequenced Fade-In Complete (Video 3s + Audio @1.5s/1.5s -> Preset 3s)'
+        )
+      }
+
+      return {
+        ok: true,
+        mode,
+        message: 'Master Sequenced Fade-In Complete — Active OBS layers playing'
+      }
+    }
+
+    // mode === 'fade_out_all'
+    const savedAudioModes = new Map<string, { loop: boolean; shuffle: boolean }>()
+    const baseVols = new Map<string, number>()
+    await Promise.all(
+      audioIds.map(async (id) => {
+        baseVols.set(id, await this.getBaselineAudioVolumeMul(id))
+        try {
+          const st = await this.getSourceStatus(id)
+          savedAudioModes.set(id, { loop: st.loop, shuffle: st.shuffle })
+          if (st.autoAdvance) {
+            await this.setPlaybackModes(id, st.loop, st.shuffle, undefined, undefined, false)
+          }
+        } catch {
+          savedAudioModes.set(id, { loop: true, shuffle: false })
+        }
+      })
+    )
+
+    const startMs = Date.now()
+    let presetStopped = false
+    let audioStopped = false
+    let autoAdvanceRestored = false
+
+    const restoreAllAudioAutoAdvance = async () => {
+      if (audioIds.length === 0 || autoAdvanceRestored) return
+      autoAdvanceRestored = true
+      await Promise.all(
+        audioIds.map(async (id) => {
+          const saved = savedAudioModes.get(id) || { loop: true, shuffle: false }
+          try {
+            await this.setPlaybackModes(id, saved.loop, saved.shuffle, undefined, undefined, true)
+          } catch {
+            // ignore
+          }
+        })
+      )
+    }
+
+    try {
+      while (this.masterSequenceEpoch === myEpoch) {
+        const elapsed = Date.now() - startMs
+        const tasks: Promise<unknown>[] = []
+
+        if (videoIds.length > 0 && elapsed <= 3150) {
+          const pAlpha = Math.min(1.0, Math.max(0.0, 1.0 - elapsed / 3000))
+          for (const id of videoIds) {
+            tasks.push(this.setSourceFadeOpacity(id, pAlpha, false))
+          }
+          if (elapsed >= 3000 && !presetStopped) {
+            presetStopped = true
+            for (const id of videoIds) {
+              tasks.push(this.controlSource({ sourceId: id, action: 'stop' }).catch(() => {}))
+            }
+          }
+        }
+
+        if (audioIds.length > 0 && elapsed >= 3000 && elapsed <= 4650) {
+          const aAlpha = Math.min(1.0, Math.max(0.0, 1.0 - (elapsed - 3000) / 1500))
+          for (const id of audioIds) {
+            tasks.push(this.setAudioVolumeMul(id, (baseVols.get(id) ?? 1.0) * aAlpha))
+            tasks.push(this.setSourceFadeOpacity(id, aAlpha, false))
+          }
+          if (elapsed >= 4500 && !audioStopped) {
+            audioStopped = true
+            tasks.push(
+              Promise.all(
+                audioIds.map((id) =>
+                  this.controlSource({ sourceId: id, action: 'stop' })
+                    .catch(() => {})
+                    .then(() => this.setAudioVolumeMul(id, baseVols.get(id) ?? 1.0))
+                )
+              ).then(() => restoreAllAudioAutoAdvance())
+            )
+          }
+        }
+
+        if (clipIds.length > 0 && elapsed >= 3000) {
+          const vAlpha = Math.min(1.0, Math.max(0.0, 1.0 - (elapsed - 3000) / 3000))
+          for (const id of clipIds) {
+            tasks.push(this.setSourceFadeOpacity(id, vAlpha, false))
+          }
+        }
+
+        await Promise.all(tasks)
+        if (elapsed >= 6000) break
+        await delay(75)
+      }
+
+      if (this.masterSequenceEpoch === myEpoch) {
+        await Promise.all([
+          ...(videoIds.length > 0 && !presetStopped
+            ? videoIds.map((id) => this.controlSource({ sourceId: id, action: 'stop' }).catch(() => {}))
+            : []),
+          ...(audioIds.length > 0
+            ? [
+                Promise.all(
+                  audioIds.map((id) =>
+                    (audioStopped
+                      ? Promise.resolve()
+                      : this.controlSource({ sourceId: id, action: 'stop' }).catch(() => {})
+                    ).then(() => this.setAudioVolumeMul(id, baseVols.get(id) ?? 1.0))
+                  )
+                ).then(() => restoreAllAudioAutoAdvance())
+              ]
+            : []),
+          ...clipIds.map((id) => this.controlSource({ sourceId: id, action: 'stop' }).catch(() => {}))
+        ])
+        logEvent(
+          'info',
+          'OBS',
+          'Master Sequenced Fade-Out Complete (Preset 3s -> Audio 1.5s + Video 3s Stopped)'
+        )
+      }
+    } finally {
+      await restoreAllAudioAutoAdvance()
+    }
+
+    return {
+      ok: true,
+      mode,
+      message: 'Master Sequenced Fade-Out Complete — Active OBS layers stopped'
+    }
   }
 
   // ==========================================================================
@@ -1100,7 +1579,7 @@ class ObsService {
   ): Promise<{ asset: string; artwork?: string }> {
     const ext = path.extname(filePath).toLowerCase()
     if (!AUDIO_EXTENSIONS.has(ext)) {
-      throw new Error(`Unsupported audio extension for milkyWay Audio: ${ext}`)
+      throw new Error(`Unsupported audio extension for Curationist Audio: ${ext}`)
     }
     const stat = await fsp.stat(filePath)
     const memoKey = `${filePath.toLowerCase()}|${stat.size}|${Math.round(stat.mtimeMs)}`
@@ -1802,7 +2281,7 @@ class ObsService {
   }
 
   // ==========================================================================
-  // milkyWay OBS Plugin Detection & Installation (%ProgramData%\obs-studio\plugins\milkyway)
+  // Curationist OBS Plugin Detection & Installation (%ProgramData%\obs-studio\plugins\curationist)
   // ==========================================================================
 
   private async runPowerShell(script: string): Promise<string> {
@@ -1860,9 +2339,33 @@ class ObsService {
     }
   }
 
+  private async retireLegacyMilkyWayPlugin(legacyDestination: string): Promise<boolean> {
+    if (!fs.existsSync(legacyDestination)) return false
+    try {
+      await fsp.rm(legacyDestination, { recursive: true, force: true })
+      return false
+    } catch {
+      // OBS may still have milkyway.dll mapped: rename .dll -> .dll.old (no UAC needed on NTFS)
+      // so OBS will NOT load the legacy plugin on next restart, then delete remaining files.
+      for (const name of ['milkyway.dll', 'milkyway-projectm.dll']) {
+        const dllPath = path.join(legacyDestination, name)
+        const oldPath = `${dllPath}.old`
+        if (fs.existsSync(oldPath)) {
+          await fsp.rm(oldPath, { force: true }).catch(() => {})
+        }
+        if (fs.existsSync(dllPath)) {
+          await fsp.rename(dllPath, oldPath).catch(() => {})
+        }
+      }
+      await fsp.rm(legacyDestination, { recursive: true, force: true }).catch(() => {})
+      return fs.existsSync(legacyDestination)
+    }
+  }
+
   async getPluginStatus(): Promise<ObsPluginStatus> {
     const programData = process.env.ProgramData || 'C:\\ProgramData'
-    const destination = path.join(programData, 'obs-studio', 'plugins', 'milkyway')
+    const destination = path.join(programData, 'obs-studio', 'plugins', 'curationist')
+    const legacyDestination = path.join(programData, 'obs-studio', 'plugins', 'milkyway')
     const payloadRoot = resolveObsPluginPayloadRoot()
 
     let payloadVersion: string | null = null
@@ -1870,18 +2373,18 @@ class ObsService {
     let payloadManifest: any = null
     try {
       payloadManifest = JSON.parse(
-        await fsp.readFile(path.join(payloadRoot, 'milkyway-install.json'), 'utf8')
+        await fsp.readFile(path.join(payloadRoot, 'curationist-install.json'), 'utf8')
       )
       payloadVersion = payloadManifest.version || null
       const dllEntry = Array.isArray(payloadManifest.files)
-        ? payloadManifest.files.find((f: any) => f.path === 'milkyway.dll')
+        ? payloadManifest.files.find((f: any) => f.path === 'curationist.dll')
         : null
       expectedDllSha256 = dllEntry?.sha256 || null
     } catch {
       payloadVersion = null
     }
 
-    const installedDllPath = path.join(destination, 'milkyway.dll')
+    const installedDllPath = path.join(destination, 'curationist.dll')
     const oldDllPath = `${installedDllPath}.old`
 
     // Auto-stage updated plugin binary if already installed in ProgramData and SHA-256 differs
@@ -1895,8 +2398,8 @@ class ObsService {
             await this.stagePluginFileWithRenameFallback(srcFile, dstFile)
           }
           await this.stagePluginFileWithRenameFallback(
-            path.join(payloadRoot, 'milkyway-install.json'),
-            path.join(destination, 'milkyway-install.json')
+            path.join(payloadRoot, 'curationist-install.json'),
+            path.join(destination, 'curationist-install.json')
           )
           logEvent(
             'info',
@@ -1909,7 +2412,7 @@ class ObsService {
       }
     }
 
-    // Check if an older milkyway.dll.old is still mapped in a running obs64.exe process
+    // Check if an older curationist.dll.old or retired legacy milkyway folder is still mapped in a running obs64.exe process
     let pendingObsRestart = false
     if (fs.existsSync(oldDllPath)) {
       try {
@@ -1918,13 +2421,21 @@ class ObsService {
         pendingObsRestart = true
       }
     }
+    if (fs.existsSync(legacyDestination)) {
+      const stillLocked = await this.retireLegacyMilkyWayPlugin(legacyDestination)
+      if (stillLocked) {
+        pendingObsRestart = true
+      }
+    }
+
+    const legacyPluginPresent = fs.existsSync(path.join(legacyDestination, 'milkyway.dll'))
 
     let installedVersion: string | null = null
     let installedHealthy = false
     let binaryMatchesPayload = true
     try {
       const installedManifest = JSON.parse(
-        await fsp.readFile(path.join(destination, 'milkyway-install.json'), 'utf8')
+        await fsp.readFile(path.join(destination, 'curationist-install.json'), 'utf8')
       )
       installedVersion = installedManifest.version || null
       if (expectedDllSha256 && fs.existsSync(installedDllPath)) {
@@ -1933,8 +2444,10 @@ class ObsService {
       }
       installedHealthy =
         binaryMatchesPayload &&
+        !legacyPluginPresent &&
         fs.existsSync(installedDllPath) &&
         fs.existsSync(path.join(destination, 'milkyway-projectm.dll')) &&
+        fs.existsSync(path.join(destination, 'data', 'manifest.json')) &&
         fs.existsSync(path.join(destination, 'data', 'effects', 'artwork.effect'))
     } catch {
       installedVersion = null
@@ -2019,8 +2532,10 @@ class ObsService {
 
     const payloadRoot = resolveObsPluginPayloadRoot()
     const destination = status.destination
+    const programData = process.env.ProgramData || 'C:\\ProgramData'
+    const legacyDestination = path.join(programData, 'obs-studio', 'plugins', 'milkyway')
     const manifest = JSON.parse(
-      await fsp.readFile(path.join(payloadRoot, 'milkyway-install.json'), 'utf8')
+      await fsp.readFile(path.join(payloadRoot, 'curationist-install.json'), 'utf8')
     )
 
     try {
@@ -2031,26 +2546,32 @@ class ObsService {
         await this.stagePluginFileWithRenameFallback(srcFile, dstFile)
       }
       await this.stagePluginFileWithRenameFallback(
-        path.join(payloadRoot, 'milkyway-install.json'),
-        path.join(destination, 'milkyway-install.json')
+        path.join(payloadRoot, 'curationist-install.json'),
+        path.join(destination, 'curationist-install.json')
       )
+      // Retire legacy milkyway OBS plugin folder without triggering UAC if OBS has the old DLL locked
+      await this.retireLegacyMilkyWayPlugin(legacyDestination)
     } catch (err: any) {
-      if (!['EACCES', 'EPERM', 'EBUSY'].includes(err?.code || '')) {
+      if (!['EACCES', 'EPERM'].includes(err?.code || '')) {
         throw err
       }
-      // Elevate copy to %ProgramData%\obs-studio\plugins\milkyway via UAC PowerShell
+      // Elevate copy to %ProgramData%\obs-studio\plugins\curationist via UAC PowerShell and remove legacy milkyway plugin
       const srcQuoted = `'${payloadRoot.replace(/'/g, "''")}'`
       const dstQuoted = `'${destination.replace(/'/g, "''")}'`
+      const legacyQuoted = `'${legacyDestination.replace(/'/g, "''")}'`
       const copyScript = `
         $ErrorActionPreference = 'Stop'
         New-Item -ItemType Directory -Path ${dstQuoted} -Force | Out-Null
-        foreach ($dll in @('milkyway.dll', 'milkyway-projectm.dll')) {
+        foreach ($dll in @('curationist.dll', 'milkyway-projectm.dll')) {
           $targetDll = Join-Path ${dstQuoted} $dll
           $oldDll = $targetDll + '.old'
           if (Test-Path -LiteralPath $oldDll) { Remove-Item -LiteralPath $oldDll -Force -ErrorAction SilentlyContinue }
           if (Test-Path -LiteralPath $targetDll) { Move-Item -LiteralPath $targetDll -Destination $oldDll -Force -ErrorAction SilentlyContinue }
         }
         Copy-Item -Path (Join-Path ${srcQuoted} '*') -Destination ${dstQuoted} -Recurse -Force
+        if (Test-Path -LiteralPath ${legacyQuoted}) {
+          Remove-Item -LiteralPath ${legacyQuoted} -Recurse -Force -ErrorAction SilentlyContinue
+        }
       `
       const encodedInner = Buffer.from(copyScript, 'utf16le').toString('base64')
       const exitCode = await this.runPowerShell(

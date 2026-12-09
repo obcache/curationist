@@ -29,18 +29,22 @@ import {
 import { ContextMenu, type ContextMenuEntry } from './ContextMenu'
 import { DockableSection } from './DockableSection'
 import { extractNormalizedDir, FolderTreeFilter } from './FolderTreeFilter'
+import { LayerInstanceSelector } from './LayerInstanceSelector'
 import { ManagedStorageSelector } from './ManagedStorageSelector'
 import { useColumnOrder } from '../hooks/useColumnOrder'
 import { useResizableColumns } from '../hooks/useResizableColumns'
 import { useVirtualTable } from '../hooks/useVirtualTable'
+import { startSidebarSectionResize } from '../utils/sidebarResize'
 import type { PanelViewItem } from './TitleBar'
 import type {
   AppSettings,
+  LayerInstance,
   Mp3DetailedMetadata,
   Mp3Track,
   MusicPlaylist,
   MusicPlaylistItem,
   MusicWorkspaceState,
+  ObsConnectionState,
   SectionLayoutState,
   SidebarSide
 } from '../types'
@@ -76,6 +80,27 @@ interface MusicWorkspaceProps {
     togglePanel: (id: string) => void
     showAllPanels: () => void
   } | null>
+  layers?: LayerInstance[]
+  selectedLayerId?: string
+  liveByLayerId?: Record<string, boolean>
+  obsConnection?: ObsConnectionState
+  onSelectLayerId?: (layerId: string) => void
+  onCreateLayer?: (opts?: {
+    name?: string
+    obsSourceId?: string
+    obsSourceName?: string
+  }) => Promise<LayerInstance | null>
+  onUpdateLayer?: (
+    layerId: string,
+    patch: {
+      name?: string
+      obsSourceId?: string
+      obsSourceName?: string
+      stagedPlaylistId?: string | null
+    }
+  ) => Promise<void>
+  onDeleteLayer?: (layerId: string) => Promise<void>
+  onPublishLayer?: (layerId: string) => Promise<void>
 }
 
 const MUSIC_SECTIONS_STORAGE_KEY = 'curationist:music-sections:v3'
@@ -219,8 +244,33 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
   onNotify,
   layoutResetCounter,
   onPanelsChange,
-  panelActionRef
+  panelActionRef,
+  layers = [],
+  selectedLayerId = 'A01',
+  liveByLayerId = {},
+  obsConnection,
+  onSelectLayerId,
+  onCreateLayer,
+  onUpdateLayer,
+  onDeleteLayer,
+  onPublishLayer
 }) => {
+  const currentLayer = useMemo(
+    () => layers.find((l) => l.id === selectedLayerId) || layers[0] || null,
+    [layers, selectedLayerId]
+  )
+  const activeLayerCode = currentLayer?.code || selectedLayerId || 'A01'
+
+  const stagedLayersByPlaylistId = useMemo(() => {
+    const map = new Map<string, LayerInstance[]>()
+    for (const l of layers) {
+      if (!l.stagedPlaylistId) continue
+      const arr = map.get(l.stagedPlaylistId) || []
+      arr.push(l)
+      map.set(l.stagedPlaylistId, arr)
+    }
+    return map
+  }, [layers])
   // Resizable columns for MP3 Library Table and Music Playlist Table
   const { widths: libColWidths, startResize: startLibColResize } = useResizableColumns(
     'curationist:music-lib-cols:v2',
@@ -300,7 +350,8 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
   } | null>(null)
 
   const [dragOverPlaylistId, setDragOverPlaylistId] = useState<string | null>(null)
-  const [dragOverPlRowId, setDragOverPlRowId] = useState<string | null>(null)
+  const [dragOverSourcePlRowId, setDragOverSourcePlRowId] = useState<string | null>(null)
+  const [dragOverStagingPlRowId, setDragOverStagingPlRowId] = useState<string | null>(null)
 
   const activeStorageFolder = useMemo(() => {
     const folders = settings.managedStorageFolders || []
@@ -322,24 +373,38 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
   const [centerTopRatio, setCenterTopRatio] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem(MUSIC_SPLIT_STORAGE_KEY))
-      return saved >= 0.18 && saved <= 0.82 ? saved : 0.52
+      return Number.isFinite(saved) && saved >= 0.02 && saved <= 0.98 ? saved : 0.52
     } catch {
       return 0.52
     }
   })
+  const [centerSplitHeight, setCenterSplitHeight] = useState<number>(0)
+  const [topHeaderMinPx, setTopHeaderMinPx] = useState<number>(64)
+  const [bottomHeaderMinPx, setBottomHeaderMinPx] = useState<number>(64)
   const centerSplitContainerRef = useRef<HTMLDivElement>(null)
+  const topPaneRef = useRef<HTMLDivElement>(null)
+  const bottomPaneRef = useRef<HTMLDivElement>(null)
   const leftSidebarRef = useRef<HTMLDivElement>(null)
   const rightSidebarRef = useRef<HTMLDivElement>(null)
 
-  const updateCenterTopRatio = (next: number) => {
-    const clamped = Math.max(0.18, Math.min(0.82, next))
+  const measurePaneHeaderHeight = useCallback((paneEl: HTMLDivElement | null): number => {
+    if (!paneEl) return 64
+    const toolbar = paneEl.querySelector('.editor-toolbar') as HTMLElement | null
+    const thead = paneEl.querySelector('thead') as HTMLElement | null
+    const tbH = toolbar ? Math.ceil(toolbar.getBoundingClientRect().height) : 36
+    const thH = thead ? Math.ceil(thead.getBoundingClientRect().height) : 26
+    return Math.max(48, tbH + thH)
+  }, [])
+
+  const updateCenterTopRatio = useCallback((next: number) => {
+    const clamped = Math.max(0.02, Math.min(0.98, next))
     setCenterTopRatio(clamped)
     try {
       localStorage.setItem(MUSIC_SPLIT_STORAGE_KEY, String(clamped))
     } catch {
       // ignore
     }
-  }
+  }, [])
 
   useEffect(() => {
     if (layoutResetCounter > 0) {
@@ -465,10 +530,15 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     col: null,
     dir: 'asc'
   })
-  const [plSort, setPlSort] = useState<{ col: PlaylistSortCol | null; dir: 'asc' | 'desc' }>({
+  const [sourcePlSort, setSourcePlSort] = useState<{ col: PlaylistSortCol | null; dir: 'asc' | 'desc' }>({
     col: null,
     dir: 'asc'
   })
+  const [stagingPlSort, setStagingPlSort] = useState<{ col: PlaylistSortCol | null; dir: 'asc' | 'desc' }>({
+    col: null,
+    dir: 'asc'
+  })
+  const [sourcePlaylistSearch, setSourcePlaylistSearch] = useState('')
 
   const cycleLibSort = (col: LibrarySortCol) => {
     setLibSort((prev) => {
@@ -478,8 +548,16 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     })
   }
 
-  const cyclePlSort = (col: PlaylistSortCol) => {
-    setPlSort((prev) => {
+  const cycleSourcePlSort = (col: PlaylistSortCol) => {
+    setSourcePlSort((prev) => {
+      if (prev.col !== col) return { col, dir: 'asc' }
+      if (prev.dir === 'asc') return { col, dir: 'desc' }
+      return { col: null, dir: 'asc' }
+    })
+  }
+
+  const cycleStagingPlSort = (col: PlaylistSortCol) => {
+    setStagingPlSort((prev) => {
       if (prev.col !== col) return { col, dir: 'asc' }
       if (prev.dir === 'asc') return { col, dir: 'desc' }
       return { col: null, dir: 'asc' }
@@ -490,13 +568,20 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
   const [lastClickedTrackId, setLastClickedTrackId] = useState<string | null>(null)
 
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null)
-  const [selectedPlaylistItemIds, setSelectedPlaylistItemIds] = useState<string[]>([])
-  const [lastClickedItemId, setLastClickedItemId] = useState<string | null>(null)
+  const [selectedSourceItemIds, setSelectedSourceItemIds] = useState<string[]>([])
+  const [lastClickedSourceItemId, setLastClickedSourceItemId] = useState<string | null>(null)
+  const [selectedStagingItemIds, setSelectedStagingItemIds] = useState<string[]>([])
+  const [lastClickedStagingItemId, setLastClickedStagingItemId] = useState<string | null>(null)
+  const [lastFocusedPane, setLastFocusedPane] = useState<'library' | 'source' | 'staging'>('library')
 
   const selectedTrackIdSet = useMemo(() => new Set(selectedTrackIds), [selectedTrackIds])
-  const selectedPlaylistItemIdSet = useMemo(
-    () => new Set(selectedPlaylistItemIds),
-    [selectedPlaylistItemIds]
+  const selectedSourceItemIdSet = useMemo(
+    () => new Set(selectedSourceItemIds),
+    [selectedSourceItemIds]
+  )
+  const selectedStagingItemIdSet = useMemo(
+    () => new Set(selectedStagingItemIds),
+    [selectedStagingItemIds]
   )
 
   const trackLookup = useMemo(() => {
@@ -509,7 +594,7 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     return { byId, byPath }
   }, [state.tracks])
 
-  const [centerTab, setCenterTab] = useState<'split' | 'playlist' | 'library' | 'json-preview'>('split')
+  const [centerTab, setCenterTab] = useState<'library' | 'selected-playlist' | 'json-preview'>('library')
   const [busy, setBusy] = useState(false)
 
   // Dialog prompts
@@ -616,45 +701,104 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     return sorted
   }, [libraryScopedTracks, selectedFolder, includeSubfolders, librarySearch, ratingFilter, libSort])
 
+  const activeJsonPlaylists: MusicPlaylist[] = useMemo(
+    () =>
+      state.playlists
+        .filter((p) => p.inActiveJson)
+        .sort((a, b) => a.activeOrder - b.activeOrder),
+    [state.playlists]
+  )
+
+  const activeObsPlaylist: MusicPlaylist | null = useMemo(
+    () =>
+      (currentLayer?.stagedPlaylistId &&
+        state.playlists.find((p) => p.id === currentLayer.stagedPlaylistId)) ||
+      activeJsonPlaylists[0] ||
+      state.playlists[0] ||
+      null,
+    [currentLayer?.stagedPlaylistId, state.playlists, activeJsonPlaylists]
+  )
+
   const selectedPlaylist: MusicPlaylist | null = useMemo(
     () => state.playlists.find((p) => p.id === selectedPlaylistId) || null,
     [state.playlists, selectedPlaylistId]
   )
 
-  const sortedPlaylistItems = useMemo(() => {
-    const items = selectedPlaylist?.items || []
-    if (!plSort.col) return items
-    const dirMul = plSort.dir === 'asc' ? 1 : -1
-    const sorted = [...items]
-    sorted.sort((a, b) => {
-      let cmp = 0
-      switch (plSort.col) {
-        case 'position':
-          cmp = a.position - b.position
-          break
-        case 'title':
-          cmp = (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' })
-          break
-        case 'artist':
-          cmp = (a.artist || '').localeCompare(b.artist || '', undefined, { sensitivity: 'base' })
-          break
-        case 'rating':
-          cmp = (a.rating || 0) - (b.rating || 0)
-          break
-        case 'show_tags':
-          cmp = Number(a.show_tags) - Number(b.show_tags)
-          break
-        case 'value':
-          cmp = (a.value || '').localeCompare(b.value || '', undefined, { sensitivity: 'base' })
-          break
-      }
-      return cmp * dirMul
-    })
-    return sorted
-  }, [selectedPlaylist?.items, plSort])
+  const sortPlaylistItemsHelper = useCallback(
+    (items: MusicPlaylistItem[], sort: { col: PlaylistSortCol | null; dir: 'asc' | 'desc' }) => {
+      if (!sort.col) return items
+      const dirMul = sort.dir === 'asc' ? 1 : -1
+      const sorted = [...items]
+      sorted.sort((a, b) => {
+        let cmp = 0
+        switch (sort.col) {
+          case 'position':
+            cmp = a.position - b.position
+            break
+          case 'title':
+            cmp = (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' })
+            break
+          case 'artist':
+            cmp = (a.artist || '').localeCompare(b.artist || '', undefined, { sensitivity: 'base' })
+            break
+          case 'rating':
+            cmp = (a.rating || 0) - (b.rating || 0)
+            break
+          case 'show_tags':
+            cmp = Number(a.show_tags) - Number(b.show_tags)
+            break
+          case 'value':
+            cmp = (a.value || '').localeCompare(b.value || '', undefined, { sensitivity: 'base' })
+            break
+        }
+        return cmp * dirMul
+      })
+      return sorted
+    },
+    []
+  )
+
+  const sortedSourcePlaylistItems = useMemo(() => {
+    const raw = selectedPlaylist?.items || []
+    const q = sourcePlaylistSearch.trim().toLowerCase()
+    const filtered = q
+      ? raw.filter(
+          (it) =>
+            (it.title || '').toLowerCase().includes(q) ||
+            (it.artist || '').toLowerCase().includes(q) ||
+            (it.value || '').toLowerCase().includes(q)
+        )
+      : raw
+    return sortPlaylistItemsHelper(filtered, sourcePlSort)
+  }, [selectedPlaylist?.items, sourcePlaylistSearch, sourcePlSort, sortPlaylistItemsHelper])
+
+  const sortedStagingPlaylistItems = useMemo(() => {
+    const raw = activeObsPlaylist?.items || []
+    return sortPlaylistItemsHelper(raw, stagingPlSort)
+  }, [activeObsPlaylist?.items, stagingPlSort, sortPlaylistItemsHelper])
 
   const libVirtual = useVirtualTable(filteredTracks.length, 26, 24)
-  const plVirtual = useVirtualTable(sortedPlaylistItems.length, 26, 24)
+  const sourcePlVirtual = useVirtualTable(sortedSourcePlaylistItems.length, 26, 24)
+  const stagingPlVirtual = useVirtualTable(sortedStagingPlaylistItems.length, 26, 24)
+
+  // Observe center split container & header heights so vertical resizing can collapse cleanly to column headers
+  useEffect(() => {
+    if (centerTab === 'json-preview') return
+    const container = centerSplitContainerRef.current
+    if (!container) return
+    const syncMeasurements = () => {
+      const h = Math.round(container.getBoundingClientRect().height)
+      if (h > 0) setCenterSplitHeight(h)
+      setTopHeaderMinPx(measurePaneHeaderHeight(topPaneRef.current))
+      setBottomHeaderMinPx(measurePaneHeaderHeight(bottomPaneRef.current))
+    }
+    syncMeasurements()
+    const ro = new ResizeObserver(syncMeasurements)
+    ro.observe(container)
+    if (topPaneRef.current) ro.observe(topPaneRef.current)
+    if (bottomPaneRef.current) ro.observe(bottomPaneRef.current)
+    return () => ro.disconnect()
+  }, [centerTab, measurePaneHeaderHeight])
 
   const pendingFocusTrackIdRef = useRef<string | null>(null)
 
@@ -688,11 +832,12 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
       onNotify(`Could not locate "${title || trackId || 'track'}" in MP3 library`)
       return
     }
-    if (centerTab !== 'split' && centerTab !== 'library') {
-      setCenterTab('split')
+    if (centerTab !== 'library') {
+      setCenterTab('library')
     }
     setSelectedTrackIds([found.id])
     setLastClickedTrackId(found.id)
+    setLastFocusedPane('library')
     pendingFocusTrackIdRef.current = found.id
 
     const alreadyVisible = filteredTracks.some((t) => t.id === found!.id)
@@ -726,39 +871,52 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     }
   }, [filteredTracks, centerTab])
 
-  const activeJsonPlaylists: MusicPlaylist[] = useMemo(
-    () =>
-      state.playlists
-        .filter((p) => p.inActiveJson)
-        .sort((a, b) => a.activeOrder - b.activeOrder),
-    [state.playlists]
-  )
-
-  const activeObsPlaylist: MusicPlaylist | null = useMemo(
-    () => activeJsonPlaylists[0] || state.playlists[0] || null,
-    [activeJsonPlaylists, state.playlists]
-  )
-
-  // Inspector track(s)
+  // Inspector track(s) driven by whichever pane was most recently interacted with
   const inspectedTracks = useMemo(() => {
+    const resolveFromItems = (pl: MusicPlaylist | null, idSet: Set<string>): Mp3Track[] => {
+      if (!pl || idSet.size === 0) return []
+      const items = (pl.items || []).filter((it) => idSet.has(it.id))
+      const trackIds = new Set<string>()
+      for (const it of items) {
+        const matched =
+          (it.trackId && trackLookup.byId.get(it.trackId)) ||
+          trackLookup.byPath.get(it.value.replace(/\\/g, '/').toLowerCase())
+        if (matched) trackIds.add(matched.id)
+      }
+      return state.tracks.filter((t) => trackIds.has(t.id))
+    }
+
+    if (lastFocusedPane === 'staging' && selectedStagingItemIds.length > 0) {
+      const res = resolveFromItems(activeObsPlaylist, selectedStagingItemIdSet)
+      if (res.length > 0) return res
+    }
+    if (lastFocusedPane === 'source' && selectedSourceItemIds.length > 0) {
+      const res = resolveFromItems(selectedPlaylist, selectedSourceItemIdSet)
+      if (res.length > 0) return res
+    }
     if (selectedTrackIds.length > 0) {
       return state.tracks.filter((t) => selectedTrackIdSet.has(t.id))
     }
-    if (selectedPlaylist && selectedPlaylistItemIds.length > 0) {
-      const items = (selectedPlaylist.items || []).filter((it) =>
-        selectedPlaylistItemIdSet.has(it.id)
-      )
-      const trackIds = new Set(items.map((it) => it.trackId).filter(Boolean) as string[])
-      return state.tracks.filter((t) => trackIds.has(t.id))
+    if (selectedSourceItemIds.length > 0) {
+      const res = resolveFromItems(selectedPlaylist, selectedSourceItemIdSet)
+      if (res.length > 0) return res
+    }
+    if (selectedStagingItemIds.length > 0) {
+      return resolveFromItems(activeObsPlaylist, selectedStagingItemIdSet)
     }
     return []
   }, [
+    lastFocusedPane,
     state.tracks,
+    trackLookup,
     selectedTrackIds.length,
     selectedTrackIdSet,
     selectedPlaylist,
-    selectedPlaylistItemIds.length,
-    selectedPlaylistItemIdSet
+    selectedSourceItemIds.length,
+    selectedSourceItemIdSet,
+    activeObsPlaylist,
+    selectedStagingItemIds.length,
+    selectedStagingItemIdSet
   ])
 
   const [tagForm, setTagForm] = useState({
@@ -882,6 +1040,7 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
 
   // Windows-style Multi-select handler for MP3 Library
   const handleTrackRowClick = (e: React.MouseEvent, trackId: string) => {
+    setLastFocusedPane('library')
     if (e.shiftKey && lastClickedTrackId) {
       const ids = filteredTracks.map((t) => t.id)
       const start = ids.indexOf(lastClickedTrackId)
@@ -908,32 +1067,40 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     }
   }
 
-  // Windows-style Multi-select handler for Playlist Items
-  const handlePlaylistItemClick = (e: React.MouseEvent, itemId: string) => {
-    const items = sortedPlaylistItems
-    if (e.shiftKey && lastClickedItemId) {
+  // Windows-style Multi-select handler for either Selected Playlist (top) or Staging Playlist (bottom)
+  const handlePlaylistItemClick = (
+    pane: 'source' | 'staging',
+    e: React.MouseEvent,
+    itemId: string
+  ) => {
+    setLastFocusedPane(pane)
+    const items = pane === 'source' ? sortedSourcePlaylistItems : sortedStagingPlaylistItems
+    const lastClicked = pane === 'source' ? lastClickedSourceItemId : lastClickedStagingItemId
+    const curSelected = pane === 'source' ? selectedSourceItemIds : selectedStagingItemIds
+    const setSelected = pane === 'source' ? setSelectedSourceItemIds : setSelectedStagingItemIds
+    const setLastClicked = pane === 'source' ? setLastClickedSourceItemId : setLastClickedStagingItemId
+
+    if (e.shiftKey && lastClicked) {
       const ids = items.map((it) => it.id)
-      const start = ids.indexOf(lastClickedItemId)
+      const start = ids.indexOf(lastClicked)
       const end = ids.indexOf(itemId)
       if (start !== -1 && end !== -1) {
         const [lo, hi] = start < end ? [start, end] : [end, start]
         const range = ids.slice(lo, hi + 1)
-        setSelectedPlaylistItemIds(
-          e.ctrlKey || e.metaKey
-            ? Array.from(new Set([...selectedPlaylistItemIds, ...range]))
-            : range
+        setSelected(
+          e.ctrlKey || e.metaKey ? Array.from(new Set([...curSelected, ...range])) : range
         )
         return
       }
     }
     if (e.ctrlKey || e.metaKey) {
-      setSelectedPlaylistItemIds((prev) =>
+      setSelected((prev) =>
         prev.includes(itemId) ? prev.filter((id) => id !== itemId) : [...prev, itemId]
       )
-      setLastClickedItemId(itemId)
+      setLastClicked(itemId)
     } else {
-      setSelectedPlaylistItemIds([itemId])
-      setLastClickedItemId(itemId)
+      setSelected([itemId])
+      setLastClicked(itemId)
     }
   }
 
@@ -1092,7 +1259,8 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
             itemIdsToDelete
           )
           onStateChange(res.state)
-          setSelectedPlaylistItemIds((prev) => prev.filter((id) => !itemIdsToDelete.includes(id)))
+          setSelectedSourceItemIds((prev) => prev.filter((id) => !itemIdsToDelete.includes(id)))
+          setSelectedStagingItemIds((prev) => prev.filter((id) => !itemIdsToDelete.includes(id)))
           onNotify(
             `Deleted ${res.deleted} audio file(s) from disk${
               res.errors.length ? ` (${res.errors.length} error(s))` : ''
@@ -1120,28 +1288,62 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     onNotify(`Added ${trackIdsToAdd.length} track(s) to "${targetPlaylist.name}"`)
   }
 
-  const handleAddSelectedTracksToPlaylist = async (insertPos?: number) => {
-    if (!selectedPlaylist || selectedTrackIds.length === 0) return
-    await handleAddTracksToTargetPlaylist(selectedPlaylist, selectedTrackIds, insertPos)
+  const resolveItemIdsToTrackIds = (pl: MusicPlaylist | null, itemIds: string[]): string[] => {
+    if (!pl || itemIds.length === 0) return []
+    const set = new Set(itemIds)
+    const resolved: string[] = []
+    for (const it of pl.items || []) {
+      if (!set.has(it.id)) continue
+      const tr =
+        (it.trackId && trackLookup.byId.get(it.trackId)) ||
+        trackLookup.byPath.get(it.value.replace(/\\/g, '/').toLowerCase())
+      if (tr) resolved.push(tr.id)
+      else if (it.trackId) resolved.push(it.trackId)
+    }
+    return resolved
   }
 
-  const handleRemovePlaylistItems = async (itemIdsToRemove = selectedPlaylistItemIds) => {
-    if (!selectedPlaylist || itemIdsToRemove.length === 0) return
+  const handleAddSelectedLibraryTracksToStaging = async (insertPos?: number) => {
+    if (!activeObsPlaylist || selectedTrackIds.length === 0) return
+    await handleAddTracksToTargetPlaylist(activeObsPlaylist, selectedTrackIds, insertPos)
+  }
+
+  const handleAddSelectedSourceItemsToStaging = async (insertPos?: number) => {
+    if (!activeObsPlaylist || !selectedPlaylist || selectedSourceItemIds.length === 0) return
+    const trackIds = resolveItemIdsToTrackIds(selectedPlaylist, selectedSourceItemIds)
+    if (trackIds.length === 0) {
+      onNotify('Selected playlist items could not be matched to library tracks')
+      return
+    }
+    await handleAddTracksToTargetPlaylist(activeObsPlaylist, trackIds, insertPos)
+  }
+
+  const handleRemovePlaylistItemsFor = async (
+    pane: 'source' | 'staging',
+    targetPlaylist: MusicPlaylist | null,
+    itemIdsToRemove: string[]
+  ) => {
+    if (!targetPlaylist || itemIdsToRemove.length === 0) return
     const next = await window.curationist.removeItemsFromMusicPlaylist(
-      selectedPlaylist.id,
+      targetPlaylist.id,
       itemIdsToRemove
     )
     onStateChange(next)
-    setSelectedPlaylistItemIds((prev) => prev.filter((id) => !itemIdsToRemove.includes(id)))
-    onNotify(`Removed ${itemIdsToRemove.length} item(s) from "${selectedPlaylist.name}"`)
+    if (pane === 'source') {
+      setSelectedSourceItemIds((prev) => prev.filter((id) => !itemIdsToRemove.includes(id)))
+    } else {
+      setSelectedStagingItemIds((prev) => prev.filter((id) => !itemIdsToRemove.includes(id)))
+    }
+    onNotify(`Removed ${itemIdsToRemove.length} item(s) from "${targetPlaylist.name}"`)
   }
 
-  const handleRemoveSelectedPlaylistItems = () =>
-    handleRemovePlaylistItems(selectedPlaylistItemIds)
-
-  const handleMovePlaylistItems = async (direction: -1 | 1, itemIdsToMove = selectedPlaylistItemIds) => {
-    if (!selectedPlaylist || itemIdsToMove.length === 0) return
-    const items = [...(selectedPlaylist.items || [])]
+  const handleMovePlaylistItemsFor = async (
+    targetPlaylist: MusicPlaylist | null,
+    direction: -1 | 1,
+    itemIdsToMove: string[]
+  ) => {
+    if (!targetPlaylist || itemIdsToMove.length === 0) return
+    const items = [...(targetPlaylist.items || [])]
     const selSet = new Set(itemIdsToMove)
     const count = items.length
 
@@ -1157,7 +1359,7 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     }
 
     const next = await window.curationist.reorderMusicPlaylistItems(
-      selectedPlaylist.id,
+      targetPlaylist.id,
       items.map((it) => it.id)
     )
     onStateChange(next)
@@ -1300,18 +1502,30 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
       },
       { type: 'separator', id: 'sep-queue' },
       {
-        id: 'add-to-playlist',
-        label: selectedPlaylist
-          ? `Add to "${selectedPlaylist.name}" (${count})`
-          : 'Add to Playlist (None Selected)',
+        id: 'add-to-staging',
+        label: activeObsPlaylist
+          ? `Add to Staging: "${activeObsPlaylist.name}" (${count})`
+          : 'Add to Staging (No Active Playlist)',
         icon: <ArrowRight size={13} />,
-        disabled: !selectedPlaylist,
+        disabled: !activeObsPlaylist,
         onClick: () => {
-          if (selectedPlaylist) {
-            handleAddTracksToTargetPlaylist(selectedPlaylist, targetIds)
+          if (activeObsPlaylist) {
+            void handleAddTracksToTargetPlaylist(activeObsPlaylist, targetIds)
           }
         }
       },
+      ...(selectedPlaylist && selectedPlaylist.id !== activeObsPlaylist?.id
+        ? [
+            {
+              id: 'add-to-selected-playlist',
+              label: `Add to Selected Playlist: "${selectedPlaylist.name}" (${count})`,
+              icon: <Plus size={13} />,
+              onClick: () => {
+                void handleAddTracksToTargetPlaylist(selectedPlaylist, targetIds)
+              }
+            } as ContextMenuEntry
+          ]
+        : []),
       {
         id: 'consolidate',
         label: `${mp3TransferVerb} to "${activeStorageFolder.label}" (${count})`,
@@ -1357,24 +1571,35 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     })
   }
 
-  const handlePlaylistItemContextMenu = (e: React.MouseEvent, item: MusicPlaylistItem) => {
+  const handlePlaylistItemContextMenu = (
+    pane: 'source' | 'staging',
+    targetPlaylist: MusicPlaylist | null,
+    e: React.MouseEvent,
+    item: MusicPlaylistItem
+  ) => {
     e.preventDefault()
     e.stopPropagation()
-    if (!selectedPlaylist) return
+    if (!targetPlaylist) return
 
-    let targetItemIds = selectedPlaylistItemIds
-    if (!selectedPlaylistItemIdSet.has(item.id)) {
+    setLastFocusedPane(pane)
+    const curIds = pane === 'source' ? selectedSourceItemIds : selectedStagingItemIds
+    const curSet = pane === 'source' ? selectedSourceItemIdSet : selectedStagingItemIdSet
+    const setIds = pane === 'source' ? setSelectedSourceItemIds : setSelectedStagingItemIds
+    const setLast = pane === 'source' ? setLastClickedSourceItemId : setLastClickedStagingItemId
+
+    let targetItemIds = curIds
+    if (!curSet.has(item.id)) {
       targetItemIds = [item.id]
-      setSelectedPlaylistItemIds(targetItemIds)
-      setLastClickedItemId(item.id)
+      setIds(targetItemIds)
+      setLast(item.id)
     }
 
     const count = targetItemIds.length
-    const plQueue = resolvePlaylistTracks(selectedPlaylist)
+    const plQueue = resolvePlaylistTracks(targetPlaylist)
     const clickedTrack =
       (item.trackId && trackLookup.byId.get(item.trackId)) ||
       trackLookup.byPath.get(item.value.replace(/\\/g, '/').toLowerCase())
-    const targetItems = (selectedPlaylist.items || []).filter((it) =>
+    const targetItems = (targetPlaylist.items || []).filter((it) =>
       targetItemIds.includes(it.id)
     )
     const selectedTracks = targetItems
@@ -1387,6 +1612,7 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     const trackIdsForConsolidate = Array.from(
       new Set(targetItems.map((it) => it.trackId).filter(Boolean) as string[])
     )
+    const trackIdsForAdd = resolveItemIdsToTrackIds(targetPlaylist, targetItemIds)
 
     const entries: ContextMenuEntry[] = [
       {
@@ -1449,22 +1675,38 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
       },
       {
         id: 'play-playlist',
-        label: `Play Entire Playlist ("${selectedPlaylist.name}")`,
+        label: `Play Entire Playlist ("${targetPlaylist.name}")`,
         icon: <ListMusic size={13} />,
-        onClick: () => handlePlayPlaylist(selectedPlaylist)
+        onClick: () => handlePlayPlaylist(targetPlaylist)
       },
+      ...(pane === 'source' && activeObsPlaylist && activeObsPlaylist.id !== targetPlaylist.id
+        ? [
+            { type: 'separator', id: 'sep-add-stage' } as ContextMenuEntry,
+            {
+              id: 'add-source-items-to-staging',
+              label: `Add to Staging: "${activeObsPlaylist.name}" (${count})`,
+              icon: <ArrowDown size={13} />,
+              disabled: trackIdsForAdd.length === 0,
+              onClick: () => {
+                if (activeObsPlaylist && trackIdsForAdd.length > 0) {
+                  void handleAddTracksToTargetPlaylist(activeObsPlaylist, trackIdsForAdd)
+                }
+              }
+            } as ContextMenuEntry
+          ]
+        : []),
       { type: 'separator', id: 'sep-move' },
       {
         id: 'move-up',
         label: `Move Up (${count})`,
         icon: <ArrowUp size={13} />,
-        onClick: () => handleMovePlaylistItems(-1, targetItemIds)
+        onClick: () => void handleMovePlaylistItemsFor(targetPlaylist, -1, targetItemIds)
       },
       {
         id: 'move-down',
         label: `Move Down (${count})`,
         icon: <ArrowDown size={13} />,
-        onClick: () => handleMovePlaylistItems(1, targetItemIds)
+        onClick: () => void handleMovePlaylistItemsFor(targetPlaylist, 1, targetItemIds)
       },
       {
         id: 'toggle-tags',
@@ -1497,16 +1739,16 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
       { type: 'separator', id: 'sep-del' },
       {
         id: 'remove-pl',
-        label: `Remove from Playlist (${count})`,
+        label: `Remove from "${targetPlaylist.name}" (${count})`,
         icon: <Trash2 size={13} />,
-        onClick: () => handleRemovePlaylistItems(targetItemIds)
+        onClick: () => void handleRemovePlaylistItemsFor(pane, targetPlaylist, targetItemIds)
       },
       {
         id: 'delete-disk-pl',
         label: `Delete from Disk Permanently (${count})...`,
         icon: <Trash2 size={13} />,
         danger: true,
-        onClick: () => requestDeletePlaylistItemsFromDisk(selectedPlaylist.id, targetItemIds)
+        onClick: () => requestDeletePlaylistItemsFromDisk(targetPlaylist.id, targetItemIds)
       }
     ]
 
@@ -1565,17 +1807,26 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     setPromptModal({ title, initialValue, onConfirm })
   }
 
-  // Stage single active playlist for OBS Curationist Audio
+  // Stage active playlist for the currently focused Audio Layer (A01, A02, ...)
   const stagePlaylistInActiveJson = async (playlistId: string) => {
     const plName = state.playlists.find((p) => p.id === playlistId)?.name || 'playlist'
+    if (currentLayer && onUpdateLayer) {
+      await onUpdateLayer(currentLayer.id, { stagedPlaylistId: playlistId })
+      onNotify(`Staged "${plName}" as ACTIVE ${activeLayerCode} playlist (Modified)`)
+      return
+    }
     const next = await window.curationist.setActiveMusicJsonPlaylists([playlistId])
     onStateChange(next)
-    onNotify(`Staged "${plName}" as active OBS Audio playlist (Modified)`)
+    onNotify(`Staged "${plName}" as ACTIVE ${activeLayerCode} playlist (Modified)`)
   }
 
   const handlePublishMusic = async () => {
     setBusy(true)
     try {
+      if (currentLayer && onPublishLayer) {
+        await onPublishLayer(currentLayer.id)
+        return
+      }
       if (activeObsPlaylist && (state.activeJsonPlaylistIds.length !== 1 || state.activeJsonPlaylistIds[0] !== activeObsPlaylist.id)) {
         await window.curationist.setActiveMusicJsonPlaylists([activeObsPlaylist.id])
       }
@@ -1625,6 +1876,144 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     onNotify(`Exported "${pl.name}" to ${savePath}`)
   }
 
+  const handlePlaylistRowContextMenu = (e: React.MouseEvent, pl: MusicPlaylist) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setSelectedPlaylistId(pl.id)
+    setSelectedSourceItemIds([])
+    const isAlreadyStaging = activeObsPlaylist?.id === pl.id
+
+    const entries: ContextMenuEntry[] = [
+      {
+        id: 'pl-promote-staging',
+        label: isAlreadyStaging
+          ? `Active ${activeLayerCode} Staging Playlist`
+          : `Promote to ${activeLayerCode} Staging`,
+        icon: <UploadCloud size={13} />,
+        disabled: isAlreadyStaging,
+        onClick: () => {
+          void stagePlaylistInActiveJson(pl.id)
+        }
+      },
+      {
+        id: 'pl-view-selected',
+        label: 'View in Selected Playlist Tab',
+        icon: <ListMusic size={13} />,
+        onClick: () => {
+          setSelectedPlaylistId(pl.id)
+          setSelectedSourceItemIds([])
+          setCenterTab('selected-playlist')
+        }
+      },
+      {
+        id: 'pl-play',
+        label: `Play Playlist "${pl.name}"`,
+        icon: <Play size={13} />,
+        disabled: (pl.items || []).length === 0,
+        onClick: () => handlePlayPlaylist(pl)
+      },
+      { type: 'separator', id: 'sep-pl-toolbar' },
+      {
+        id: 'pl-new',
+        label: 'New Playlist...',
+        icon: <Plus size={13} />,
+        onClick: () =>
+          openPrompt('New Music Playlist Name', 'New Playlist', async (val) => {
+            const res = await window.curationist.createMusicPlaylist(val, false)
+            onStateChange(res.state)
+            setSelectedPlaylistId(res.newId)
+            onNotify(`Created playlist "${val}"`)
+          })
+      },
+      {
+        id: 'pl-rename',
+        label: 'Rename Playlist...',
+        icon: <Edit3 size={13} />,
+        onClick: () =>
+          openPrompt('Rename Playlist', pl.name, async (val) => {
+            const next = await window.curationist.renameMusicPlaylist(pl.id, val)
+            onStateChange(next)
+          })
+      },
+      {
+        id: 'pl-duplicate',
+        label: 'Duplicate Playlist',
+        icon: <Copy size={13} />,
+        onClick: async () => {
+          const res = await window.curationist.duplicateMusicPlaylist(pl.id)
+          onStateChange(res.state)
+          setSelectedPlaylistId(res.newId)
+        }
+      },
+      {
+        id: 'pl-import',
+        label: 'Import Playlists (.json)...',
+        icon: <Upload size={13} />,
+        onClick: () => {
+          void handleImportExternalJson()
+        }
+      },
+      {
+        id: 'pl-export',
+        label: 'Export Playlist (.json)...',
+        icon: <Download size={13} />,
+        onClick: () => {
+          void handleExportSinglePlaylist(pl)
+        }
+      },
+      { type: 'separator', id: 'sep-pl-delete' },
+      {
+        id: 'pl-delete',
+        label: `Delete Playlist "${pl.name}"`,
+        icon: <Trash2 size={13} />,
+        danger: true,
+        onClick: async () => {
+          const next = await window.curationist.deleteMusicPlaylist(pl.id)
+          onStateChange(next)
+        }
+      }
+    ]
+
+    setContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      headerLabel: pl.name,
+      entries
+    })
+  }
+
+  const handlePlaylistsBackgroundContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      headerLabel: 'All Known Playlists',
+      entries: [
+        {
+          id: 'pl-bg-new',
+          label: 'New Playlist...',
+          icon: <Plus size={13} />,
+          onClick: () =>
+            openPrompt('New Music Playlist Name', 'New Playlist', async (val) => {
+              const res = await window.curationist.createMusicPlaylist(val, false)
+              onStateChange(res.state)
+              setSelectedPlaylistId(res.newId)
+              onNotify(`Created playlist "${val}"`)
+            })
+        },
+        {
+          id: 'pl-bg-import',
+          label: 'Import Playlists (.json)...',
+          icon: <Upload size={13} />,
+          onClick: () => {
+            void handleImportExternalJson()
+          }
+        }
+      ]
+    })
+  }
+
   // Renderers for each dockable section
   const renderSection = (
     sec: SectionLayoutState,
@@ -1651,6 +2040,7 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
             canMoveDown={canMoveDown}
             onMoveOrder={moveSectionOrder}
             style={style}
+            dataTutorialId="music-playlists-panel"
             actions={
               <>
                 <button
@@ -1727,16 +2117,17 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
               </>
             }
           >
-            <div className="list-scroll">
+            <div className="list-scroll" onContextMenu={handlePlaylistsBackgroundContextMenu}>
               {state.playlists.map((pl) => {
-                const isSelected = pl.id === selectedPlaylistId
+                const isSelectedSource = pl.id === selectedPlaylistId
+                const isActiveObs = activeObsPlaylist?.id === pl.id
                 const isDragTarget = dragOverPlaylistId === `known-${pl.id}`
                 return (
                   <div
                     key={pl.id}
-                    className={`list-row ${isSelected ? 'selected' : ''} ${
-                      isDragTarget ? 'drag-target-playlist' : ''
-                    }`}
+                    className={`list-row ${isActiveObs ? 'playlist-active-obs' : ''} ${
+                      isSelectedSource ? 'playlist-selected-source' : ''
+                    } ${isDragTarget ? 'drag-target-playlist' : ''}`}
                     draggable
                     onDragStart={(e) => {
                       e.dataTransfer.setData('application/x-curationist-playlist-id', pl.id)
@@ -1798,17 +2189,35 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
                     }}
                     onClick={() => {
                       setSelectedPlaylistId(pl.id)
-                      setSelectedPlaylistItemIds([])
+                      setSelectedSourceItemIds([])
                     }}
+                    onDoubleClick={() => {
+                      setSelectedPlaylistId(pl.id)
+                      setSelectedSourceItemIds([])
+                      setCenterTab('selected-playlist')
+                    }}
+                    onContextMenu={(e) => handlePlaylistRowContextMenu(e, pl)}
                   >
                     <div className="list-row-main">
-                      <ListMusic size={13} />
+                      <ListMusic
+                        size={13}
+                        color={isActiveObs ? '#4ec9b0' : isSelectedSource ? '#38bdf8' : undefined}
+                      />
                       <span className="list-row-title">{pl.name}</span>
                     </div>
                     <div className="list-row-meta" onClick={(e) => e.stopPropagation()}>
-                      {activeObsPlaylist?.id === pl.id && (
-                        <span className="badge synced">Active OBS</span>
-                      )}
+                      {(stagedLayersByPlaylistId.get(pl.id) || (isActiveObs ? [{ id: activeLayerCode, code: activeLayerCode }] : [])).map((l) => (
+                        <span
+                          key={l.id}
+                          className="badge synced"
+                          style={{
+                            opacity: l.code === activeLayerCode ? 1 : 0.72
+                          }}
+                          title={`Staged as active playlist for layer ${l.code}`}
+                        >
+                          ACTIVE {l.code}
+                        </span>
+                      ))}
                       <span>{pl.itemCount}</span>
                       <button
                         className="icon-btn"
@@ -1817,10 +2226,10 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
                       >
                         <Play size={11} />
                       </button>
-                      {activeObsPlaylist?.id !== pl.id && (
+                      {!isActiveObs && (
                         <button
                           className="icon-btn accent"
-                          title="Stage as Active OBS Audio Playlist"
+                          title={`Promote to ${activeLayerCode} Staging`}
                           onClick={() => stagePlaylistInActiveJson(pl.id)}
                         >
                           <ArrowRight size={12} />
@@ -1848,6 +2257,7 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
             onHide={hideSection}
             canMoveUp={canMoveUp}
             canMoveDown={canMoveDown}
+            dataTutorialId="music-libraries-panel"
             onMoveOrder={moveSectionOrder}
             style={style}
             actions={
@@ -1970,10 +2380,10 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
           <DockableSection
             key={sec.id}
             id={sec.id}
-            title="Active OBS Audio Playlist"
+            title={`Active ${activeLayerCode} Audio Playlist`}
             count={activeObsPlaylist?.itemCount || 0}
-            badgeText={state.isModified ? 'MODIFIED' : 'SYNCED'}
-            badgeVariant={state.isModified ? 'modified' : 'synced'}
+            badgeText={(currentLayer ? currentLayer.isModified : state.isModified) ? 'MODIFIED' : 'SYNCED'}
+            badgeVariant={(currentLayer ? currentLayer.isModified : state.isModified) ? 'modified' : 'synced'}
             side={sec.side}
             collapsed={sec.collapsed}
             onToggleCollapse={toggleCollapse}
@@ -1983,6 +2393,7 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
             canMoveDown={canMoveDown}
             onMoveOrder={moveSectionOrder}
             style={style}
+            dataTutorialId="music-active-obs-panel"
             actions={
               <>
                 <button
@@ -2010,7 +2421,7 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
                   className="icon-btn"
                   title="View Raw JSON Draft"
                   onClick={() =>
-                    setCenterTab(centerTab === 'json-preview' ? 'split' : 'json-preview')
+                    setCenterTab(centerTab === 'json-preview' ? 'library' : 'json-preview')
                   }
                 >
                   <FileJson size={13} />
@@ -2157,8 +2568,9 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
                       key={item.id}
                       className="list-row"
                       onClick={() => {
-                        setSelectedPlaylistId(activeObsPlaylist.id)
-                        setSelectedPlaylistItemIds([item.id])
+                        setLastFocusedPane('staging')
+                        setSelectedStagingItemIds([item.id])
+                        setLastClickedStagingItemId(item.id)
                       }}
                       onDoubleClick={() => {
                         if (matchedTrack) onPlayTrack(matchedTrack, fullPlQueue, 'play_now')
@@ -2238,6 +2650,7 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
             canMoveDown={canMoveDown}
             onMoveOrder={moveSectionOrder}
             style={style}
+            dataTutorialId="music-id3-inspector"
           >
             {inspectedTracks.length === 0 ? (
               <div className="empty-placeholder">
@@ -2609,10 +3022,14 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
   )
 
   // Drag splitter logic
-  const startResize = (side: SidebarSide, e: React.MouseEvent) => {
+  const startResize = (side: SidebarSide, e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault()
+    const handleEl = e.currentTarget
     const startX = e.clientX
     const initialWidth = side === 'left' ? leftWidth : rightWidth
+    handleEl.classList.add('dragging')
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
     const onMove = (ev: MouseEvent) => {
       const delta = ev.clientX - startX
       if (side === 'left') {
@@ -2622,6 +3039,9 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
       }
     }
     const onUp = () => {
+      handleEl.classList.remove('dragging')
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
@@ -2629,20 +3049,36 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     window.addEventListener('mouseup', onUp)
   }
 
-  const startCenterVerticalResize = (e: React.MouseEvent) => {
+  const startCenterVerticalResize = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault()
     const container = centerSplitContainerRef.current
     if (!container) return
     const rect = container.getBoundingClientRect()
     if (rect.height <= 0) return
 
+    const handleEl = e.currentTarget
+    const splitterH = 6
+    const measuredTopMin = measurePaneHeaderHeight(topPaneRef.current)
+    const measuredBottomMin = measurePaneHeaderHeight(bottomPaneRef.current)
+    setTopHeaderMinPx(measuredTopMin)
+    setBottomHeaderMinPx(measuredBottomMin)
+
+    handleEl.classList.add('dragging')
+    document.body.style.cursor = 'row-resize'
+    document.body.style.userSelect = 'none'
+
     const onMove = (ev: MouseEvent) => {
       const r = container.getBoundingClientRect()
       if (r.height <= 0) return
-      const ratio = (ev.clientY - r.top) / r.height
-      updateCenterTopRatio(ratio)
+      const minTop = Math.min(measuredTopMin, Math.floor((r.height - splitterH) / 2))
+      const maxTop = Math.max(minTop, r.height - splitterH - measuredBottomMin)
+      const desiredTop = Math.max(minTop, Math.min(maxTop, ev.clientY - r.top))
+      updateCenterTopRatio(desiredTop / r.height)
     }
     const onUp = () => {
+      handleEl.classList.remove('dragging')
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
@@ -2654,44 +3090,16 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     secA: SectionLayoutState,
     secB: SectionLayoutState,
     containerRef: React.RefObject<HTMLDivElement | null>,
-    e: React.MouseEvent
+    e: React.MouseEvent<HTMLDivElement>
   ) => {
-    e.preventDefault()
-    const container = containerRef.current
-    if (!container) return
-    const containerHeight = container.getBoundingClientRect().height
-    if (containerHeight <= 0) return
-
-    const startY = e.clientY
-    const startSizeA = secA.size || 1
-    const startSizeB = secB.size || 1
-    const totalSize = startSizeA + startSizeB
-
-    document.body.style.cursor = 'row-resize'
-    document.body.style.userSelect = 'none'
-
-    const onMove = (ev: MouseEvent) => {
-      const deltaY = ev.clientY - startY
-      const deltaRatio = (deltaY / containerHeight) * totalSize * 2
-      const newSizeA = Math.max(0.2, startSizeA + deltaRatio)
-      const newSizeB = Math.max(0.2, totalSize - (newSizeA - startSizeA))
-      updateSections((prev) =>
-        prev.map((s) => {
-          if (s.id === secA.id) return { ...s, size: newSizeA }
-          if (s.id === secB.id) return { ...s, size: newSizeB }
-          return s
-        })
-      )
-    }
-
-    const onUp = () => {
-      document.body.style.cursor = ''
-      document.body.style.userSelect = ''
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
-    }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
+    startSidebarSectionResize({
+      secA,
+      secB,
+      container: containerRef.current,
+      event: e,
+      updateSections,
+      minSectionPx: 60
+    })
   }
 
   const renderSidebarSections = (
@@ -2741,6 +3149,576 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
     return elements
   }
 
+  const renderPlaylistPane = (
+    pane: 'source' | 'staging',
+    containerStyle: React.CSSProperties,
+    paneRef: React.RefObject<HTMLDivElement | null>
+  ) => {
+    const isSource = pane === 'source'
+    const targetPlaylist = isSource ? selectedPlaylist : activeObsPlaylist
+    const items = isSource ? sortedSourcePlaylistItems : sortedStagingPlaylistItems
+    const virtual = isSource ? sourcePlVirtual : stagingPlVirtual
+    const sort = isSource ? sourcePlSort : stagingPlSort
+    const onCycleSort = isSource ? cycleSourcePlSort : cycleStagingPlSort
+    const selectedIds = isSource ? selectedSourceItemIds : selectedStagingItemIds
+    const selectedIdSet = isSource ? selectedSourceItemIdSet : selectedStagingItemIdSet
+    const setSelectedIds = isSource ? setSelectedSourceItemIds : setSelectedStagingItemIds
+    const dragOverRowId = isSource ? dragOverSourcePlRowId : dragOverStagingPlRowId
+    const setDragOverRowId = isSource ? setDragOverSourcePlRowId : setDragOverStagingPlRowId
+    const sameAsStaging = Boolean(
+      isSource && targetPlaylist && activeObsPlaylist && targetPlaylist.id === activeObsPlaylist.id
+    )
+
+    const stagingAddCount =
+      centerTab === 'library' ? selectedTrackIds.length : selectedSourceItemIds.length
+    const stagingAddDisabled =
+      !activeObsPlaylist ||
+      (centerTab === 'library'
+        ? selectedTrackIds.length === 0
+        : selectedSourceItemIds.length === 0 ||
+          !selectedPlaylist ||
+          selectedPlaylist.id === activeObsPlaylist.id)
+
+    return (
+      <div
+        ref={paneRef}
+        style={containerStyle}
+        onDragOver={(e) => {
+          if (
+            e.dataTransfer.types.includes('application/x-curationist-track-ids') ||
+            e.dataTransfer.types.includes('application/x-curationist-playlist-id') ||
+            e.dataTransfer.types.includes('application/x-curationist-playlist-item-drag')
+          ) {
+            e.preventDefault()
+            e.dataTransfer.dropEffect = 'copy'
+          }
+        }}
+        onDrop={(e) => {
+          if (!targetPlaylist) return
+          const rawItemDrag = e.dataTransfer.getData('application/x-curationist-playlist-item-drag')
+          if (rawItemDrag) {
+            try {
+              const parsed = JSON.parse(rawItemDrag) as { playlistId: string; itemIds: string[] }
+              if (parsed.playlistId === targetPlaylist.id) {
+                return
+              }
+            } catch {
+              // ignore
+            }
+          }
+          const rawPlId = e.dataTransfer.getData('application/x-curationist-playlist-id')
+          if (rawPlId && rawPlId !== targetPlaylist.id) {
+            const sourcePl = state.playlists.find((p) => p.id === rawPlId)
+            if (sourcePl) {
+              const trackIds = resolvePlaylistTracks(sourcePl).map((t) => t.id)
+              if (trackIds.length > 0) {
+                void handleAddTracksToTargetPlaylist(targetPlaylist, trackIds)
+              }
+            }
+            return
+          }
+          const raw = e.dataTransfer.getData('application/x-curationist-track-ids')
+          if (raw) {
+            try {
+              const ids = JSON.parse(raw) as string[]
+              if (ids.length > 0) {
+                void handleAddTracksToTargetPlaylist(targetPlaylist, ids)
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }}
+      >
+        <div className="editor-toolbar playlist-header-toolbar">
+          <div className="playlist-toolbar-left">
+            <ListMusic size={15} color={isSource ? '#38bdf8' : '#4ec9b0'} />
+            <span className="playlist-header-title">
+              {targetPlaylist
+                ? isSource
+                  ? targetPlaylist.name
+                  : `Staging (${activeLayerCode}): ${targetPlaylist.name}`
+                : isSource
+                  ? 'Select a Playlist'
+                  : `No Active ${activeLayerCode} Playlist`}
+            </span>
+            {targetPlaylist && (
+              <span
+                className="playlist-count-circle"
+                title={`${targetPlaylist.items?.length || 0} tracks in playlist`}
+              >
+                {targetPlaylist.items?.length || 0}
+              </span>
+            )}
+            {!isSource && targetPlaylist && (
+              <span className="badge synced" style={{ marginLeft: 4 }}>
+                ACTIVE {activeLayerCode}
+              </span>
+            )}
+            {isSource && sameAsStaging && (
+              <span className="badge synced" style={{ marginLeft: 4 }}>
+                ACTIVE {activeLayerCode}
+              </span>
+            )}
+          </div>
+
+          {isSource ? (
+            <div className="playlist-toolbar-center" style={{ flex: 1, maxWidth: 320 }}>
+              <input
+                className="vscode-input"
+                placeholder={
+                  targetPlaylist
+                    ? `Filter tracks in "${targetPlaylist.name}"...`
+                    : 'Filter selected playlist...'
+                }
+                value={sourcePlaylistSearch}
+                onChange={(e) => setSourcePlaylistSearch(e.target.value)}
+                disabled={!targetPlaylist}
+                style={{ width: '100%' }}
+              />
+            </div>
+          ) : (
+            <div className="playlist-toolbar-center" />
+          )}
+
+          <div className="playlist-toolbar-right">
+            {isSource ? (
+              <button
+                className="vscode-btn primary"
+                disabled={
+                  !activeObsPlaylist ||
+                  !targetPlaylist ||
+                  selectedIds.length === 0 ||
+                  sameAsStaging
+                }
+                onClick={() => void handleAddSelectedSourceItemsToStaging()}
+                title={
+                  sameAsStaging
+                    ? 'This playlist is already the Active OBS Staging Playlist'
+                    : `Add selected tracks to Staging Playlist "${activeObsPlaylist?.name || ''}"`
+                }
+              >
+                <ArrowDown size={12} /> Add to Staging ({selectedIds.length})
+              </button>
+            ) : (
+              <button
+                className="vscode-btn"
+                disabled={stagingAddDisabled}
+                onClick={() => {
+                  if (centerTab === 'library') {
+                    void handleAddSelectedLibraryTracksToStaging()
+                  } else {
+                    void handleAddSelectedSourceItemsToStaging()
+                  }
+                }}
+                title={
+                  centerTab === 'library'
+                    ? 'Append selected MP3 Library tracks to Staging Playlist'
+                    : `Append selected tracks from "${selectedPlaylist?.name || 'Selected Playlist'}" to Staging Playlist`
+                }
+              >
+                <Plus size={12} /> Add Selected ({stagingAddCount})
+              </button>
+            )}
+            <button
+              className="icon-btn"
+              disabled={!targetPlaylist || selectedIds.length === 0}
+              onClick={() => void handleMovePlaylistItemsFor(targetPlaylist, -1, selectedIds)}
+              title="Move Selected Up"
+            >
+              <ArrowUp size={13} />
+            </button>
+            <button
+              className="icon-btn"
+              disabled={!targetPlaylist || selectedIds.length === 0}
+              onClick={() => void handleMovePlaylistItemsFor(targetPlaylist, 1, selectedIds)}
+              title="Move Selected Down"
+            >
+              <ArrowDown size={13} />
+            </button>
+            <button
+              className="vscode-btn"
+              disabled={!targetPlaylist || selectedIds.length === 0}
+              onClick={() => void handleRemovePlaylistItemsFor(pane, targetPlaylist, selectedIds)}
+              title={`Remove selected items from "${targetPlaylist?.name || 'playlist'}"`}
+            >
+              <Trash2 size={12} /> Remove ({selectedIds.length})
+            </button>
+            {targetPlaylist && (
+              <button
+                className="vscode-btn primary"
+                disabled={!targetPlaylist.items || targetPlaylist.items.length === 0}
+                onClick={() => handlePlayPlaylist(targetPlaylist)}
+                title={`Play all tracks in "${targetPlaylist.name}"`}
+              >
+                <Play size={11} /> Play
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div
+          className="data-table-container"
+          ref={virtual.containerRef}
+          onScroll={virtual.onScroll}
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+              e.preventDefault()
+              setSelectedIds(items.map((it) => it.id))
+            } else if (e.key === 'Delete' && selectedIds.length > 0 && targetPlaylist) {
+              void handleRemovePlaylistItemsFor(pane, targetPlaylist, selectedIds)
+            }
+          }}
+        >
+          {!targetPlaylist ? (
+            <div className="empty-placeholder">
+              <span>
+                {isSource
+                  ? 'Select a playlist from All Known Playlists to browse its tracks here'
+                  : 'Create or promote a playlist to Staging to edit your Active OBS Audio Playlist'}
+              </span>
+            </div>
+          ) : (
+            <table className="data-table">
+              <thead>
+                <tr>
+                  {plColOrder.map((col) => {
+                    const dragProps = getPlHeaderDragProps(col)
+                    if (col === 'play' || col === 'dir') {
+                      return (
+                        <th
+                          key={col}
+                          {...dragProps}
+                          className={dragProps.className}
+                          style={{ width: plColWidths[col], cursor: 'grab' }}
+                          title="Drag column header to reorder"
+                        >
+                          {col === 'play' ? 'Play' : 'Dir'}
+                          <div
+                            className="col-resize-handle"
+                            onMouseDown={(e) => startPlColResize(col, e)}
+                          />
+                        </th>
+                      )
+                    }
+                    const labelMap: Record<Exclude<MusicPlColKey, 'play' | 'dir'>, string> = {
+                      position: '#',
+                      title: 'Title',
+                      artist: 'Artist',
+                      rating: 'Rating',
+                      show_tags: 'Show Tags',
+                      value: 'File Path (value)'
+                    }
+                    return (
+                      <th
+                        key={col}
+                        {...dragProps}
+                        className={`sortable-th ${dragProps.className}`.trim()}
+                        style={{ width: plColWidths[col], cursor: 'grab' }}
+                        onClick={() => onCycleSort(col)}
+                        title="Click to sort • Drag column header to reorder"
+                      >
+                        <div className="th-sort-content">
+                          <span>{labelMap[col]}</span>
+                          {sort.col === col && (
+                            <span className="sort-indicator">
+                              {sort.dir === 'asc' ? '▲' : '▼'}
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          className="col-resize-handle"
+                          onMouseDown={(e) => startPlColResize(col, e)}
+                        />
+                      </th>
+                    )
+                  })}
+                </tr>
+              </thead>
+              <tbody>
+                {virtual.topSpacerHeight > 0 && (
+                  <tr aria-hidden="true" style={{ height: virtual.topSpacerHeight }}>
+                    <td colSpan={plColOrder.length} style={{ padding: 0, border: 'none' }} />
+                  </tr>
+                )}
+                {items.slice(virtual.startIndex, virtual.endIndex).map((item) => {
+                  const isSel = selectedIdSet.has(item.id)
+                  const isDragRow = dragOverRowId === item.id
+                  const matchedTrack =
+                    (item.trackId && trackLookup.byId.get(item.trackId)) ||
+                    trackLookup.byPath.get(item.value.replace(/\\/g, '/').toLowerCase())
+                  const isPlaying = Boolean(matchedTrack && playingTrackId === matchedTrack.id)
+
+                  return (
+                    <tr
+                      key={item.id}
+                      className={`${isSel ? 'selected' : ''} ${isPlaying ? 'playing' : ''} ${
+                        isDragRow ? 'drag-over-row' : ''
+                      }`}
+                      draggable
+                      onDragStart={(e) => {
+                        const dragIds = isSel ? selectedIds : [item.id]
+                        e.dataTransfer.setData(
+                          'application/x-curationist-playlist-item-drag',
+                          JSON.stringify({ playlistId: targetPlaylist.id, itemIds: dragIds })
+                        )
+                        const resolvedTrackIds = resolveItemIdsToTrackIds(targetPlaylist, dragIds)
+                        if (resolvedTrackIds.length > 0) {
+                          e.dataTransfer.setData(
+                            'application/x-curationist-track-ids',
+                            JSON.stringify(resolvedTrackIds)
+                          )
+                        }
+                        e.dataTransfer.effectAllowed = 'copyMove'
+                      }}
+                      onDragOver={(e) => {
+                        if (
+                          e.dataTransfer.types.includes(
+                            'application/x-curationist-playlist-item-drag'
+                          ) ||
+                          e.dataTransfer.types.includes('application/x-curationist-track-ids') ||
+                          e.dataTransfer.types.includes('application/x-curationist-playlist-id')
+                        ) {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          setDragOverRowId(item.id)
+                        }
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverRowId === item.id) setDragOverRowId(null)
+                      }}
+                      onDrop={async (e) => {
+                        setDragOverRowId(null)
+                        const rawDrag = e.dataTransfer.getData(
+                          'application/x-curationist-playlist-item-drag'
+                        )
+                        if (rawDrag && targetPlaylist) {
+                          try {
+                            const parsed = JSON.parse(rawDrag) as {
+                              playlistId: string
+                              itemIds: string[]
+                            }
+                            if (parsed.playlistId === targetPlaylist.id) {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              const moveSet = new Set(parsed.itemIds)
+                              const allItems = targetPlaylist.items || []
+                              const remaining = allItems.filter((it) => !moveSet.has(it.id))
+                              const movingItems = allItems.filter((it) => moveSet.has(it.id))
+                              const targetIdx = remaining.findIndex((it) => it.id === item.id)
+                              const insertAt = targetIdx === -1 ? remaining.length : targetIdx
+                              remaining.splice(insertAt, 0, ...movingItems)
+                              const next = await window.curationist.reorderMusicPlaylistItems(
+                                targetPlaylist.id,
+                                remaining.map((it) => it.id)
+                              )
+                              onStateChange(next)
+                              return
+                            }
+                          } catch {
+                            // fall through to track insert
+                          }
+                        }
+                        const rawPlId = e.dataTransfer.getData(
+                          'application/x-curationist-playlist-id'
+                        )
+                        if (rawPlId && targetPlaylist && rawPlId !== targetPlaylist.id) {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          const sourcePl = state.playlists.find((p) => p.id === rawPlId)
+                          if (sourcePl) {
+                            const trackIds = resolvePlaylistTracks(sourcePl).map((t) => t.id)
+                            if (trackIds.length > 0) {
+                              await handleAddTracksToTargetPlaylist(
+                                targetPlaylist,
+                                trackIds,
+                                item.position
+                              )
+                            }
+                          }
+                          return
+                        }
+                        const rawTracks = e.dataTransfer.getData(
+                          'application/x-curationist-track-ids'
+                        )
+                        if (rawTracks && targetPlaylist) {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          try {
+                            const trackIds = JSON.parse(rawTracks) as string[]
+                            if (trackIds.length > 0) {
+                              await handleAddTracksToTargetPlaylist(
+                                targetPlaylist,
+                                trackIds,
+                                item.position
+                              )
+                            }
+                          } catch {
+                            // ignore
+                          }
+                        }
+                      }}
+                      onClick={(e) => handlePlaylistItemClick(pane, e, item.id)}
+                      onContextMenu={(e) =>
+                        handlePlaylistItemContextMenu(pane, targetPlaylist, e, item)
+                      }
+                      onDoubleClick={() => {
+                        if (matchedTrack && targetPlaylist) {
+                          onPlayTrack(matchedTrack, resolvePlaylistTracks(targetPlaylist))
+                        }
+                      }}
+                    >
+                      {plColOrder.map((col) => {
+                        switch (col) {
+                          case 'position':
+                            return (
+                              <td
+                                key={col}
+                                style={{ fontFamily: 'var(--font-mono)', color: '#8b949e' }}
+                              >
+                                {item.position + 1}
+                              </td>
+                            )
+                          case 'play':
+                            return (
+                              <td key={col} style={{ textAlign: 'center' }}>
+                                <button
+                                  className="icon-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    if (matchedTrack && targetPlaylist) {
+                                      onPlayTrack(
+                                        matchedTrack,
+                                        resolvePlaylistTracks(targetPlaylist)
+                                      )
+                                    }
+                                  }}
+                                  title="Play Track in Playlist"
+                                >
+                                  <Play size={11} />
+                                </button>
+                              </td>
+                            )
+                          case 'title':
+                            return <td key={col}>{item.title}</td>
+                          case 'artist':
+                            return <td key={col}>{item.artist}</td>
+                          case 'rating':
+                            return (
+                              <td key={col} onClick={(e) => e.stopPropagation()}>
+                                {matchedTrack ? (
+                                  <Mp3StarRating
+                                    rating={matchedTrack.rating || 0}
+                                    onChange={(newRating) =>
+                                      handleSetMp3Rating([matchedTrack.id], newRating)
+                                    }
+                                  />
+                                ) : (
+                                  <span style={{ color: '#6e7681', fontSize: 11 }}>—</span>
+                                )}
+                              </td>
+                            )
+                          case 'show_tags':
+                            return (
+                              <td key={col} style={{ textAlign: 'center' }}>
+                                <input
+                                  type="checkbox"
+                                  className="subtle-checkbox"
+                                  checked={item.show_tags}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={async (e) => {
+                                    const next =
+                                      await window.curationist.updateMusicPlaylistItemInline(
+                                        item.id,
+                                        { show_tags: e.target.checked }
+                                      )
+                                    onStateChange(next)
+                                  }}
+                                />
+                              </td>
+                            )
+                          case 'value':
+                            return (
+                              <td
+                                key={col}
+                                style={{
+                                  fontFamily: 'var(--font-mono)',
+                                  fontSize: 11,
+                                  color: item.fileExists === false ? '#f14c4c' : '#8b949e'
+                                }}
+                                title={item.value}
+                              >
+                                {item.value}
+                              </td>
+                            )
+                          case 'dir':
+                            return (
+                              <td key={col} style={{ textAlign: 'center' }}>
+                                <button
+                                  className="icon-btn"
+                                  title="Reveal in Windows Explorer"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    window.curationist.showItemInFolder(item.value)
+                                  }}
+                                >
+                                  <ExternalLink size={11} />
+                                </button>
+                              </td>
+                            )
+                        }
+                      })}
+                    </tr>
+                  )
+                })}
+                {virtual.bottomSpacerHeight > 0 && (
+                  <tr aria-hidden="true" style={{ height: virtual.bottomSpacerHeight }}>
+                    <td colSpan={plColOrder.length} style={{ padding: 0, border: 'none' }} />
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  const splitterH = 6
+  const topPaneStyle: React.CSSProperties =
+    centerSplitHeight > 0
+      ? (() => {
+          const minTop = Math.min(topHeaderMinPx, Math.floor((centerSplitHeight - splitterH) / 2))
+          const maxTop = Math.max(minTop, centerSplitHeight - splitterH - bottomHeaderMinPx)
+          const targetTop = Math.max(
+            minTop,
+            Math.min(maxTop, Math.round(centerTopRatio * centerSplitHeight))
+          )
+          return {
+            flex: `0 0 ${targetTop}px`,
+            minHeight: minTop,
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden'
+          }
+        })()
+      : {
+          flex: `0 0 calc(${(centerTopRatio * 100).toFixed(2)}% - 3px)`,
+          minHeight: topHeaderMinPx,
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden'
+        }
+
+  const bottomPaneStyle: React.CSSProperties = {
+    flex: '1 1 0%',
+    minHeight: bottomHeaderMinPx,
+    display: 'flex',
+    flexDirection: 'column',
+    overflow: 'hidden'
+  }
+
   return (
     <div className="workspace-columns">
       {/* LEFT SIDEBAR */}
@@ -2757,26 +3735,42 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
       <div className="center-editor-pane">
         <div className="editor-tabbar">
           <div className="editor-tabs">
-            <div
-              className={`editor-tab ${centerTab === 'split' ? 'active' : ''}`}
-              onClick={() => setCenterTab('split')}
-            >
-              <span>Split View: MP3 Library &amp; Active Playlist</span>
-            </div>
+            {obsConnection && onSelectLayerId && onCreateLayer && onUpdateLayer && onDeleteLayer && onPublishLayer && (
+              <LayerInstanceSelector
+                layerType="audio"
+                layers={layers}
+                selectedLayerId={selectedLayerId}
+                obsConnection={obsConnection}
+                liveByLayerId={liveByLayerId}
+                playlists={state.playlists.map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  itemCount: p.itemCount
+                }))}
+                onSelectLayerId={onSelectLayerId}
+                onCreateLayer={onCreateLayer}
+                onUpdateLayer={onUpdateLayer}
+                onDeleteLayer={onDeleteLayer}
+                onPublishLayer={onPublishLayer}
+              />
+            )}
             <div
               className={`editor-tab ${centerTab === 'library' ? 'active' : ''}`}
               onClick={() => setCenterTab('library')}
+              title={`MP3 Library (${filteredTracks.length} tracks)`}
             >
-              <span>MP3 Library Table ({filteredTracks.length})</span>
+              <span>MP3 Library</span>
             </div>
             <div
-              className={`editor-tab ${centerTab === 'playlist' ? 'active' : ''}`}
-              onClick={() => setCenterTab('playlist')}
+              className={`editor-tab ${centerTab === 'selected-playlist' ? 'active' : ''}`}
+              onClick={() => setCenterTab('selected-playlist')}
+              title={
+                selectedPlaylist
+                  ? `Selected Playlist: ${selectedPlaylist.name} (${selectedPlaylist.items?.length || 0} tracks)`
+                  : 'Selected Playlist (click any playlist in All Known Playlists)'
+              }
             >
-              <span>
-                Playlist: {selectedPlaylist ? selectedPlaylist.name : '(None)'} (
-                {selectedPlaylist?.items?.length || 0})
-              </span>
+              <span>Selected Playlist</span>
             </div>
             <div
               className={`editor-tab ${centerTab === 'json-preview' ? 'active' : ''}`}
@@ -2792,6 +3786,7 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
             settings={settings}
             onUpdateSettings={onUpdateSettings}
             onNotify={onNotify}
+            hideLabel
           />
         </div>
 
@@ -2836,21 +3831,10 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
             ref={centerSplitContainerRef}
             style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', minHeight: 0 }}
           >
-            {/* MP3 LIBRARY PANE (shown in 'split' or 'library') */}
-            {(centerTab === 'split' || centerTab === 'library') && (
-              <div
-                style={{
-                  flex:
-                    centerTab === 'split'
-                      ? `0 0 calc(${(centerTopRatio * 100).toFixed(2)}% - 3px)`
-                      : 1,
-                  minHeight: centerTab === 'split' ? 110 : 0,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  overflow: 'hidden'
-                }}
-              >
-                <div className="editor-toolbar">
+            {/* TOP SECTION: Determined by active tab ('MP3 Library' or 'Selected Playlist') */}
+            {centerTab === 'library' ? (
+              <div ref={topPaneRef} style={topPaneStyle}>
+                <div className="editor-toolbar" data-tutorial-id="music-table-toolbar">
                   <div className="editor-toolbar-group" style={{ flex: 1, maxWidth: 560 }}>
                     <input
                       className="vscode-input"
@@ -2922,11 +3906,11 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
                     </button>
                     <button
                       className="vscode-btn primary"
-                      disabled={!selectedPlaylist || selectedTrackIds.length === 0}
-                      onClick={() => handleAddSelectedTracksToPlaylist()}
-                      title={`Add selected MP3s to "${selectedPlaylist?.name || 'Playlist'}"`}
+                      disabled={!activeObsPlaylist || selectedTrackIds.length === 0}
+                      onClick={() => void handleAddSelectedLibraryTracksToStaging()}
+                      title={`Add selected MP3s to Staging Playlist "${activeObsPlaylist?.name || 'Active OBS Playlist'}"`}
                     >
-                      <ArrowRight size={12} /> Add to Playlist ({selectedTrackIds.length})
+                      <ArrowDown size={12} /> Add to Staging ({selectedTrackIds.length})
                     </button>
                     <button
                       className="vscode-btn"
@@ -3156,474 +4140,19 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
                   </table>
                 </div>
               </div>
+            ) : (
+              renderPlaylistPane('source', topPaneStyle, topPaneRef)
             )}
 
-            {centerTab === 'split' && (
-              <div
-                className="splitter-handle-horizontal"
-                onMouseDown={startCenterVerticalResize}
-                onDoubleClick={() => updateCenterTopRatio(0.5)}
-                title="Drag to resize Library and Playlist panels (double-click to reset 50/50)"
-              />
-            )}
+            <div
+              className="splitter-handle-horizontal"
+              onMouseDown={startCenterVerticalResize}
+              onDoubleClick={() => updateCenterTopRatio(0.5)}
+              title="Drag vertically up to top headers or down to bottom headers (double-click to reset 50/50)"
+            />
 
-            {/* SELECTED PLAYLIST EDITOR PANE (shown in 'split' or 'playlist') */}
-            {(centerTab === 'split' || centerTab === 'playlist') && (
-              <div
-                style={{
-                  flex: 1,
-                  minHeight: centerTab === 'split' ? 110 : 0,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  overflow: 'hidden'
-                }}
-                onDragOver={(e) => {
-                  if (
-                    e.dataTransfer.types.includes('application/x-curationist-track-ids') ||
-                    e.dataTransfer.types.includes('application/x-curationist-playlist-id')
-                  ) {
-                    e.preventDefault()
-                    e.dataTransfer.dropEffect = 'copy'
-                  }
-                }}
-                onDrop={(e) => {
-                  if (!selectedPlaylist) return
-                  const rawPlId = e.dataTransfer.getData('application/x-curationist-playlist-id')
-                  if (rawPlId && rawPlId !== selectedPlaylist.id) {
-                    const sourcePl = state.playlists.find((p) => p.id === rawPlId)
-                    if (sourcePl) {
-                      const trackIds = resolvePlaylistTracks(sourcePl).map((t) => t.id)
-                      if (trackIds.length > 0) {
-                        handleAddTracksToTargetPlaylist(selectedPlaylist, trackIds)
-                      }
-                    }
-                    return
-                  }
-                  const raw = e.dataTransfer.getData('application/x-curationist-track-ids')
-                  if (raw) {
-                    try {
-                      const ids = JSON.parse(raw) as string[]
-                      if (ids.length > 0) {
-                        handleAddTracksToTargetPlaylist(selectedPlaylist, ids)
-                      }
-                    } catch {
-                      // ignore
-                    }
-                  }
-                }}
-              >
-                <div className="editor-toolbar playlist-header-toolbar">
-                  <div className="playlist-toolbar-left">
-                    <ListMusic size={15} color="#4d85bd" />
-                    <span className="playlist-header-title">
-                      {selectedPlaylist ? selectedPlaylist.name : 'Select a Playlist'}
-                    </span>
-                    {selectedPlaylist && (
-                      <span
-                        className="playlist-count-circle"
-                        title={`${selectedPlaylist.items?.length || 0} tracks in playlist`}
-                      >
-                        {selectedPlaylist.items?.length || 0}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="playlist-toolbar-center">
-                    {selectedPlaylist && activeObsPlaylist?.id === selectedPlaylist.id ? (
-                      <span className="badge synced">Staged for Active OBS Audio</span>
-                    ) : (
-                      selectedPlaylist && (
-                        <button
-                          className="vscode-btn"
-                          onClick={() => stagePlaylistInActiveJson(selectedPlaylist.id)}
-                        >
-                          <ArrowRight size={11} /> Stage for OBS Audio
-                        </button>
-                      )
-                    )}
-                  </div>
-
-                  <div className="playlist-toolbar-right">
-                    <button
-                      className="vscode-btn"
-                      disabled={!selectedPlaylist || selectedTrackIds.length === 0}
-                      onClick={() => handleAddSelectedTracksToPlaylist()}
-                      title="Append selected library tracks to this playlist"
-                    >
-                      <Plus size={12} /> Add Selected Library Tracks ({selectedTrackIds.length})
-                    </button>
-                    <button
-                      className="icon-btn"
-                      disabled={selectedPlaylistItemIds.length === 0}
-                      onClick={() => handleMovePlaylistItems(-1)}
-                      title="Move Selected Up"
-                    >
-                      <ArrowUp size={13} />
-                    </button>
-                    <button
-                      className="icon-btn"
-                      disabled={selectedPlaylistItemIds.length === 0}
-                      onClick={() => handleMovePlaylistItems(1)}
-                      title="Move Selected Down"
-                    >
-                      <ArrowDown size={13} />
-                    </button>
-                    <button
-                      className="vscode-btn"
-                      disabled={selectedPlaylistItemIds.length === 0}
-                      onClick={handleRemoveSelectedPlaylistItems}
-                      title="Remove selected items from this playlist"
-                    >
-                      <Trash2 size={12} /> Remove ({selectedPlaylistItemIds.length})
-                    </button>
-                    {selectedPlaylist && (
-                      <button
-                        className="vscode-btn primary"
-                        disabled={!selectedPlaylist.items || selectedPlaylist.items.length === 0}
-                        onClick={() => handlePlayPlaylist(selectedPlaylist)}
-                        title={`Play all tracks in "${selectedPlaylist.name}"`}
-                      >
-                        <Play size={11} /> Play Playlist
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div
-                  className="data-table-container"
-                  ref={plVirtual.containerRef}
-                  onScroll={plVirtual.onScroll}
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
-                      e.preventDefault()
-                      setSelectedPlaylistItemIds(
-                        (selectedPlaylist?.items || []).map((it) => it.id)
-                      )
-                    } else if (e.key === 'Delete' && selectedPlaylistItemIds.length > 0) {
-                      handleRemoveSelectedPlaylistItems()
-                    }
-                  }}
-                >
-                  {!selectedPlaylist ? (
-                    <div className="empty-placeholder">
-                      <span>Select or create a playlist to view and edit its tracks</span>
-                    </div>
-                  ) : (
-                    <table className="data-table">
-                      <thead>
-                        <tr>
-                          {plColOrder.map((col) => {
-                            const dragProps = getPlHeaderDragProps(col)
-                            if (col === 'play' || col === 'dir') {
-                              return (
-                                <th
-                                  key={col}
-                                  {...dragProps}
-                                  className={dragProps.className}
-                                  style={{ width: plColWidths[col], cursor: 'grab' }}
-                                  title="Drag column header to reorder"
-                                >
-                                  {col === 'play' ? 'Play' : 'Dir'}
-                                  <div
-                                    className="col-resize-handle"
-                                    onMouseDown={(e) => startPlColResize(col, e)}
-                                  />
-                                </th>
-                              )
-                            }
-                            const labelMap: Record<Exclude<MusicPlColKey, 'play' | 'dir'>, string> = {
-                              position: '#',
-                              title: 'Title',
-                              artist: 'Artist',
-                              rating: 'Rating',
-                              show_tags: 'Show Tags',
-                              value: 'File Path (value)'
-                            }
-                            return (
-                              <th
-                                key={col}
-                                {...dragProps}
-                                className={`sortable-th ${dragProps.className}`.trim()}
-                                style={{ width: plColWidths[col], cursor: 'grab' }}
-                                onClick={() => cyclePlSort(col)}
-                                title="Click to sort • Drag column header to reorder"
-                              >
-                                <div className="th-sort-content">
-                                  <span>{labelMap[col]}</span>
-                                  {plSort.col === col && (
-                                    <span className="sort-indicator">
-                                      {plSort.dir === 'asc' ? '▲' : '▼'}
-                                    </span>
-                                  )}
-                                </div>
-                                <div
-                                  className="col-resize-handle"
-                                  onMouseDown={(e) => startPlColResize(col, e)}
-                                />
-                              </th>
-                            )
-                          })}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {plVirtual.topSpacerHeight > 0 && (
-                          <tr aria-hidden="true" style={{ height: plVirtual.topSpacerHeight }}>
-                            <td colSpan={plColOrder.length} style={{ padding: 0, border: 'none' }} />
-                          </tr>
-                        )}
-                        {sortedPlaylistItems
-                          .slice(plVirtual.startIndex, plVirtual.endIndex)
-                          .map((item) => {
-                            const isSel = selectedPlaylistItemIdSet.has(item.id)
-                            const isDragRow = dragOverPlRowId === item.id
-                            const matchedTrack =
-                              (item.trackId && trackLookup.byId.get(item.trackId)) ||
-                              trackLookup.byPath.get(item.value.replace(/\\/g, '/').toLowerCase())
-
-                            return (
-                              <tr
-                                key={item.id}
-                                className={`${isSel ? 'selected' : ''} ${
-                                  isDragRow ? 'drag-over-row' : ''
-                                }`}
-                                draggable
-                                onDragStart={(e) => {
-                                  const dragIds = isSel ? selectedPlaylistItemIds : [item.id]
-                                  e.dataTransfer.setData(
-                                    'application/x-curationist-playlist-item-ids',
-                                    JSON.stringify(dragIds)
-                                  )
-                                  // Also attach resolved track IDs so items can be dragged from this playlist into any other playlist in 'All Known Playlists'!
-                                  const dragIdSet = new Set(dragIds)
-                                  const resolvedTrackIds: string[] = []
-                                  for (const it of selectedPlaylist.items || []) {
-                                    if (!dragIdSet.has(it.id)) continue
-                                    const tr =
-                                      (it.trackId && trackLookup.byId.get(it.trackId)) ||
-                                      trackLookup.byPath.get(
-                                        it.value.replace(/\\/g, '/').toLowerCase()
-                                      )
-                                    if (tr) resolvedTrackIds.push(tr.id)
-                                  }
-                                  if (resolvedTrackIds.length > 0) {
-                                    e.dataTransfer.setData(
-                                      'application/x-curationist-track-ids',
-                                      JSON.stringify(resolvedTrackIds)
-                                    )
-                                  }
-                                  e.dataTransfer.effectAllowed = 'copyMove'
-                                }}
-                                onDragOver={(e) => {
-                                  if (
-                                    e.dataTransfer.types.includes(
-                                      'application/x-curationist-playlist-item-ids'
-                                    ) ||
-                                    e.dataTransfer.types.includes(
-                                      'application/x-curationist-track-ids'
-                                    ) ||
-                                    e.dataTransfer.types.includes(
-                                      'application/x-curationist-playlist-id'
-                                    )
-                                  ) {
-                                    e.preventDefault()
-                                    e.stopPropagation()
-                                    setDragOverPlRowId(item.id)
-                                  }
-                                }}
-                                onDragLeave={() => {
-                                  if (dragOverPlRowId === item.id) setDragOverPlRowId(null)
-                                }}
-                                onDrop={async (e) => {
-                                  setDragOverPlRowId(null)
-                                  const rawMove = e.dataTransfer.getData(
-                                    'application/x-curationist-playlist-item-ids'
-                                  )
-                                  if (rawMove && selectedPlaylist) {
-                                    e.preventDefault()
-                                    e.stopPropagation()
-                                    try {
-                                      const movingIds = JSON.parse(rawMove) as string[]
-                                      const moveSet = new Set(movingIds)
-                                      const allItems = selectedPlaylist.items || []
-                                      const remaining = allItems.filter((it) => !moveSet.has(it.id))
-                                      const movingItems = allItems.filter((it) => moveSet.has(it.id))
-                                      const targetIdx = remaining.findIndex((it) => it.id === item.id)
-                                      const insertAt =
-                                        targetIdx === -1 ? remaining.length : targetIdx
-                                      remaining.splice(insertAt, 0, ...movingItems)
-                                      const next =
-                                        await window.curationist.reorderMusicPlaylistItems(
-                                          selectedPlaylist.id,
-                                          remaining.map((it) => it.id)
-                                        )
-                                      onStateChange(next)
-                                    } catch {
-                                      // ignore
-                                    }
-                                    return
-                                  }
-                                  const rawPlId = e.dataTransfer.getData(
-                                    'application/x-curationist-playlist-id'
-                                  )
-                                  if (rawPlId && selectedPlaylist && rawPlId !== selectedPlaylist.id) {
-                                    e.preventDefault()
-                                    e.stopPropagation()
-                                    const sourcePl = state.playlists.find((p) => p.id === rawPlId)
-                                    if (sourcePl) {
-                                      const trackIds = resolvePlaylistTracks(sourcePl).map((t) => t.id)
-                                      if (trackIds.length > 0) {
-                                        await handleAddTracksToTargetPlaylist(
-                                          selectedPlaylist,
-                                          trackIds,
-                                          item.position
-                                        )
-                                      }
-                                    }
-                                    return
-                                  }
-                                  const rawTracks = e.dataTransfer.getData(
-                                    'application/x-curationist-track-ids'
-                                  )
-                                  if (rawTracks && selectedPlaylist) {
-                                    e.preventDefault()
-                                    e.stopPropagation()
-                                    try {
-                                      const trackIds = JSON.parse(rawTracks) as string[]
-                                      if (trackIds.length > 0) {
-                                        await handleAddTracksToTargetPlaylist(
-                                          selectedPlaylist,
-                                          trackIds,
-                                          item.position
-                                        )
-                                      }
-                                    } catch {
-                                      // ignore
-                                    }
-                                  }
-                                }}
-                                onClick={(e) => handlePlaylistItemClick(e, item.id)}
-                                onContextMenu={(e) => handlePlaylistItemContextMenu(e, item)}
-                                onDoubleClick={() => {
-                                  if (matchedTrack && selectedPlaylist) {
-                                    onPlayTrack(matchedTrack, resolvePlaylistTracks(selectedPlaylist))
-                                  }
-                                }}
-                              >
-                                {plColOrder.map((col) => {
-                                  switch (col) {
-                                    case 'position':
-                                      return (
-                                        <td
-                                          key={col}
-                                          style={{ fontFamily: 'var(--font-mono)', color: '#8b949e' }}
-                                        >
-                                          {item.position + 1}
-                                        </td>
-                                      )
-                                    case 'play':
-                                      return (
-                                        <td key={col} style={{ textAlign: 'center' }}>
-                                          <button
-                                            className="icon-btn"
-                                            onClick={(e) => {
-                                              e.stopPropagation()
-                                              if (matchedTrack && selectedPlaylist) {
-                                                onPlayTrack(
-                                                  matchedTrack,
-                                                  resolvePlaylistTracks(selectedPlaylist)
-                                                )
-                                              }
-                                            }}
-                                            title="Play Track in Playlist"
-                                          >
-                                            <Play size={11} />
-                                          </button>
-                                        </td>
-                                      )
-                                    case 'title':
-                                      return <td key={col}>{item.title}</td>
-                                    case 'artist':
-                                      return <td key={col}>{item.artist}</td>
-                                    case 'rating':
-                                      return (
-                                        <td key={col} onClick={(e) => e.stopPropagation()}>
-                                          {matchedTrack ? (
-                                            <Mp3StarRating
-                                              rating={matchedTrack.rating || 0}
-                                              onChange={(newRating) =>
-                                                handleSetMp3Rating([matchedTrack.id], newRating)
-                                              }
-                                            />
-                                          ) : (
-                                            <span style={{ color: '#6e7681', fontSize: 11 }}>—</span>
-                                          )}
-                                        </td>
-                                      )
-                                    case 'show_tags':
-                                      return (
-                                        <td key={col} style={{ textAlign: 'center' }}>
-                                          <input
-                                            type="checkbox"
-                                            className="subtle-checkbox"
-                                            checked={item.show_tags}
-                                            onClick={(e) => e.stopPropagation()}
-                                            onChange={async (e) => {
-                                              const next =
-                                                await window.curationist.updateMusicPlaylistItemInline(
-                                                  item.id,
-                                                  { show_tags: e.target.checked }
-                                                )
-                                              onStateChange(next)
-                                            }}
-                                          />
-                                        </td>
-                                      )
-                                    case 'value':
-                                      return (
-                                        <td
-                                          key={col}
-                                          style={{
-                                            fontFamily: 'var(--font-mono)',
-                                            fontSize: 11,
-                                            color: item.fileExists === false ? '#f14c4c' : '#8b949e'
-                                          }}
-                                          title={item.value}
-                                        >
-                                          {item.value}
-                                        </td>
-                                      )
-                                    case 'dir':
-                                      return (
-                                        <td key={col} style={{ textAlign: 'center' }}>
-                                          <button
-                                            className="icon-btn"
-                                            title="Reveal in Windows Explorer"
-                                            onClick={(e) => {
-                                              e.stopPropagation()
-                                              window.curationist.showItemInFolder(item.value)
-                                            }}
-                                          >
-                                            <ExternalLink size={11} />
-                                          </button>
-                                        </td>
-                                      )
-                                  }
-                                })}
-                              </tr>
-                            )
-                          })}
-                        {plVirtual.bottomSpacerHeight > 0 && (
-                          <tr aria-hidden="true" style={{ height: plVirtual.bottomSpacerHeight }}>
-                            <td colSpan={plColOrder.length} style={{ padding: 0, border: 'none' }} />
-                          </tr>
-                        )}
-                      </tbody>
-                    </table>
-                  )}
-                </div>
-              </div>
-            )}
+            {/* BOTTOM SECTION: ALWAYS the Active OBS Staging Playlist */}
+            {renderPlaylistPane('staging', bottomPaneStyle, bottomPaneRef)}
           </div>
         )}
       </div>
@@ -3651,7 +4180,18 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
 
       {/* Multi-line <SYNCED LYRICS> Editor Modal */}
       {syncedLyricsModalOpen && inspectedTracks.length === 1 && (
-        <div className="modal-backdrop" onClick={() => setSyncedLyricsModalOpen(false)}>
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && e.currentTarget.dataset.backdropDown === '1') {
+              setSyncedLyricsModalOpen(false)
+            }
+            e.currentTarget.dataset.backdropDown = '0'
+          }}
+        >
           <div
             className="modal-window"
             style={{ width: 620, maxWidth: '94vw' }}
@@ -3768,7 +4308,18 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
 
       {/* Permanent Disk Deletion Confirmation Modal */}
       {confirmDeleteDiskModal && (
-        <div className="modal-backdrop" onClick={() => setConfirmDeleteDiskModal(null)}>
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && e.currentTarget.dataset.backdropDown === '1') {
+              setConfirmDeleteDiskModal(null)
+            }
+            e.currentTarget.dataset.backdropDown = '0'
+          }}
+        >
           <div
             className="modal-window"
             style={{ width: 460 }}
@@ -3808,7 +4359,18 @@ export const MusicWorkspace: React.FC<MusicWorkspaceProps> = ({
 
       {/* Quick Input Modal for New/Rename */}
       {promptModal && (
-        <div className="modal-backdrop" onClick={() => setPromptModal(null)}>
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && e.currentTarget.dataset.backdropDown === '1') {
+              setPromptModal(null)
+            }
+            e.currentTarget.dataset.backdropDown = '0'
+          }}
+        >
           <form
             className="modal-window"
             style={{ width: 400 }}

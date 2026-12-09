@@ -5,6 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import type {
   AppSettings,
+  LayerInstance,
+  LayerType,
   Mp3Library,
   Mp3Track,
   MusicPlaylist,
@@ -21,6 +23,7 @@ import type {
   VideoPlaylistItem,
   VideoWorkspaceState
 } from '../src/types'
+import { LAYER_TYPE_REGISTRY } from '../src/types'
 
 let db: DatabaseSync | null = null
 
@@ -245,7 +248,21 @@ export function getDefaultSettings(): AppSettings {
     obsExecutablePath: '',
     obsPersistentConnect: true,
     showSetupWizardOnStartup: true,
-    setupWizardCompleted: false
+    setupWizardCompleted: false,
+    useObsDriverSettingsForLocalPreview: false,
+    localAudioCrossfadeSec: 0,
+    localAudioLoop: true,
+    localAudioShuffle: false,
+    localVideoCrossfadeSec: 0,
+    localVideoLoop: true,
+    localVideoShuffle: false,
+    localVideoAdvanceOnSongChange: false,
+    localPresetAutoAdvance: true,
+    localPresetIntervalSec: 15,
+    localPresetTransitionMs: 2500,
+    localPresetLoop: true,
+    localPresetShuffle: false,
+    localPresetAdvanceOnSongChange: false
   }
 }
 
@@ -441,6 +458,22 @@ export function initDatabase(dbFilePath: string): DatabaseSync {
       codec TEXT NOT NULL DEFAULT 'MP3',
       file_size INTEGER NOT NULL DEFAULT 0
     );
+
+    CREATE TABLE IF NOT EXISTS layer_instances (
+      id TEXT PRIMARY KEY,
+      layer_type TEXT NOT NULL,
+      code TEXT NOT NULL,
+      name TEXT NOT NULL DEFAULT '',
+      obs_source_id TEXT NOT NULL DEFAULT '',
+      obs_source_name TEXT NOT NULL DEFAULT '',
+      staged_playlist_id TEXT,
+      is_modified INTEGER NOT NULL DEFAULT 0,
+      last_published_at TEXT,
+      order_index INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_layer_instances_type ON layer_instances(layer_type, order_index);
   `)
 
   // Backfill mp3_track_meta for any existing mp3_tracks without touching cover_art_base64 overflow pages
@@ -1059,4 +1092,332 @@ function safeParseJsonArray(raw: string): string[] {
   } catch {
     return []
   }
+}
+
+// ============================================================================
+// GENERIC MULTI-INSTANCE COMPOSITING LAYER REGISTRY (A01.., V01.., P01.., + future)
+// ============================================================================
+
+function mapLayerRow(r: any): LayerInstance {
+  return {
+    id: String(r.id),
+    layerType: r.layer_type as LayerType,
+    code: String(r.code),
+    name: String(r.name || ''),
+    obsSourceId: String(r.obs_source_id || ''),
+    obsSourceName: String(r.obs_source_name || ''),
+    stagedPlaylistId: r.staged_playlist_id ? String(r.staged_playlist_id) : null,
+    isModified: Boolean(r.is_modified),
+    lastPublishedAt: r.last_published_at ? String(r.last_published_at) : null,
+    orderIndex: Number(r.order_index || 0),
+    createdAt: String(r.created_at || '')
+  }
+}
+
+export function ensureDefaultLayerInstances(): void {
+  const d = getDb()
+  const settings = getSettings()
+  const now = new Date().toISOString()
+
+  const ensureType = (
+    layerType: LayerType,
+    defaultObsSourceId: string,
+    defaultStagedPlaylistId: string | null
+  ) => {
+    const existing = d
+      .prepare(`SELECT COUNT(*) as c FROM layer_instances WHERE layer_type = ?`)
+      .get(layerType) as { c: number }
+    if (Number(existing?.c || 0) > 0) {
+      if (defaultStagedPlaylistId) {
+        const primary = d
+          .prepare(
+            `SELECT id, staged_playlist_id FROM layer_instances WHERE layer_type = ? ORDER BY order_index ASC, code ASC LIMIT 1`
+          )
+          .get(layerType) as { id: string; staged_playlist_id: string | null } | undefined
+        if (primary && !primary.staged_playlist_id) {
+          d.prepare(`UPDATE layer_instances SET staged_playlist_id = ? WHERE id = ?`).run(
+            defaultStagedPlaylistId,
+            primary.id
+          )
+        }
+      }
+      return
+    }
+    const prefix = LAYER_TYPE_REGISTRY[layerType].prefix
+    const code = `${prefix}01`
+    d.prepare(
+      `INSERT OR IGNORE INTO layer_instances
+       (id, layer_type, code, name, obs_source_id, obs_source_name, staged_playlist_id, is_modified, last_published_at, order_index, created_at)
+       VALUES (?, ?, ?, '', ?, '', ?, 0, NULL, 0, ?)`
+    ).run(code, layerType, code, defaultObsSourceId || '', defaultStagedPlaylistId, now)
+  }
+
+  const activeMusicPl = d
+    .prepare(
+      `SELECT id FROM music_playlists ORDER BY CASE WHEN in_active_json = 1 THEN 0 ELSE 1 END, active_order ASC, LOWER(name) ASC LIMIT 1`
+    )
+    .get() as { id: string } | undefined
+
+  const activeVideoPl = d
+    .prepare(
+      `SELECT id FROM video_playlists ORDER BY CASE WHEN is_active = 1 THEN 0 ELSE 1 END, LOWER(name) ASC LIMIT 1`
+    )
+    .get() as { id: string } | undefined
+
+  const activePresetPl = d
+    .prepare(
+      `SELECT id FROM preset_playlists ORDER BY CASE WHEN is_active_dat = 1 THEN 0 ELSE 1 END, LOWER(name) ASC LIMIT 1`
+    )
+    .get() as { id: string } | undefined
+
+  ensureType('audio', settings.selectedObsAudioSourceId || '', activeMusicPl?.id || null)
+  ensureType('video', settings.selectedObsClipSourceId || '', activeVideoPl?.id || null)
+  ensureType('preset', settings.selectedObsVideoSourceId || '', activePresetPl?.id || null)
+}
+
+export function getLayerInstances(layerType?: LayerType): LayerInstance[] {
+  ensureDefaultLayerInstances()
+  const d = getDb()
+  const rows = layerType
+    ? (d
+        .prepare(
+          `SELECT * FROM layer_instances WHERE layer_type = ? ORDER BY order_index ASC, code ASC`
+        )
+        .all(layerType) as Array<any>)
+    : (d
+        .prepare(`SELECT * FROM layer_instances ORDER BY layer_type ASC, order_index ASC, code ASC`)
+        .all() as Array<any>)
+  return rows.map(mapLayerRow)
+}
+
+export function getLayerInstanceById(id: string): LayerInstance | null {
+  ensureDefaultLayerInstances()
+  const d = getDb()
+  const row = d.prepare(`SELECT * FROM layer_instances WHERE id = ?`).get(id) as any
+  return row ? mapLayerRow(row) : null
+}
+
+function nextLayerCode(layerType: LayerType): string {
+  const d = getDb()
+  const prefix = LAYER_TYPE_REGISTRY[layerType].prefix
+  const rows = d
+    .prepare(`SELECT code FROM layer_instances WHERE layer_type = ?`)
+    .all(layerType) as Array<{ code: string }>
+  const used = new Set(rows.map((r) => String(r.code || '').toUpperCase()))
+  for (let n = 1; n <= 99; n++) {
+    const candidate = `${prefix}${String(n).padStart(2, '0')}`
+    if (!used.has(candidate)) return candidate
+  }
+  return `${prefix}${rows.length + 1}`
+}
+
+export function createLayerInstance(
+  layerType: LayerType,
+  options?: {
+    name?: string
+    obsSourceId?: string
+    obsSourceName?: string
+    stagedPlaylistId?: string | null
+  }
+): { created: LayerInstance; layers: LayerInstance[] } {
+  ensureDefaultLayerInstances()
+  const d = getDb()
+  const code = nextLayerCode(layerType)
+  const maxOrderRow = d
+    .prepare(`SELECT MAX(order_index) as m FROM layer_instances WHERE layer_type = ?`)
+    .get(layerType) as { m: number | null }
+  const nextOrder = Number(maxOrderRow?.m ?? -1) + 1
+  const now = new Date().toISOString()
+
+  let stagedPlaylistId = options?.stagedPlaylistId ?? null
+  if (stagedPlaylistId === null) {
+    const primary = d
+      .prepare(
+        `SELECT staged_playlist_id FROM layer_instances WHERE layer_type = ? ORDER BY order_index ASC, code ASC LIMIT 1`
+      )
+      .get(layerType) as { staged_playlist_id: string | null } | undefined
+    stagedPlaylistId = primary?.staged_playlist_id || null
+  }
+
+  d.prepare(
+    `INSERT INTO layer_instances
+     (id, layer_type, code, name, obs_source_id, obs_source_name, staged_playlist_id, is_modified, last_published_at, order_index, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)`
+  ).run(
+    code,
+    layerType,
+    code,
+    (options?.name || '').trim(),
+    (options?.obsSourceId || '').trim(),
+    (options?.obsSourceName || '').trim(),
+    stagedPlaylistId,
+    nextOrder,
+    now
+  )
+
+  const created = getLayerInstanceById(code)!
+  return { created, layers: getLayerInstances() }
+}
+
+export function updateLayerInstance(
+  layerId: string,
+  patch: {
+    name?: string
+    obsSourceId?: string
+    obsSourceName?: string
+    stagedPlaylistId?: string | null
+    isModified?: boolean
+  }
+): LayerInstance[] {
+  ensureDefaultLayerInstances()
+  const d = getDb()
+  const existing = getLayerInstanceById(layerId)
+  if (!existing) return getLayerInstances()
+
+  const nextName = patch.name !== undefined ? patch.name.trim() : existing.name
+  const nextObsSourceId =
+    patch.obsSourceId !== undefined ? patch.obsSourceId.trim() : existing.obsSourceId
+  const nextObsSourceName =
+    patch.obsSourceName !== undefined ? patch.obsSourceName.trim() : existing.obsSourceName
+  const stagedChanged =
+    patch.stagedPlaylistId !== undefined && patch.stagedPlaylistId !== existing.stagedPlaylistId
+  const nextStagedId =
+    patch.stagedPlaylistId !== undefined ? patch.stagedPlaylistId : existing.stagedPlaylistId
+  const nextModified =
+    patch.isModified !== undefined ? patch.isModified : stagedChanged ? true : existing.isModified
+
+  d.prepare(
+    `UPDATE layer_instances
+     SET name = ?, obs_source_id = ?, obs_source_name = ?, staged_playlist_id = ?, is_modified = ?
+     WHERE id = ?`
+  ).run(
+    nextName,
+    nextObsSourceId,
+    nextObsSourceName,
+    nextStagedId,
+    nextModified ? 1 : 0,
+    layerId
+  )
+
+  // Keep primary layer synced with legacy settings & active playlist flags
+  const primary = d
+    .prepare(
+      `SELECT id FROM layer_instances WHERE layer_type = ? ORDER BY order_index ASC, code ASC LIMIT 1`
+    )
+    .get(existing.layerType) as { id: string } | undefined
+
+  if (primary?.id === layerId) {
+    if (patch.obsSourceId !== undefined) {
+      if (existing.layerType === 'audio') {
+        updateSettings({ selectedObsAudioSourceId: nextObsSourceId })
+      } else if (existing.layerType === 'video') {
+        updateSettings({ selectedObsClipSourceId: nextObsSourceId })
+      } else if (existing.layerType === 'preset') {
+        updateSettings({ selectedObsVideoSourceId: nextObsSourceId })
+      }
+    }
+    if (stagedChanged && nextStagedId) {
+      if (existing.layerType === 'audio') {
+        d.prepare(`UPDATE music_playlists SET in_active_json = 0, active_order = 9999`).run()
+        d.prepare(`UPDATE music_playlists SET in_active_json = 1, active_order = 0 WHERE id = ?`).run(
+          nextStagedId
+        )
+        setDomainModified('music', true)
+      } else if (existing.layerType === 'video') {
+        d.prepare(`UPDATE video_playlists SET is_active = 0`).run()
+        d.prepare(`UPDATE video_playlists SET is_active = 1 WHERE id = ?`).run(nextStagedId)
+        setDomainModified('video', true)
+      } else if (existing.layerType === 'preset') {
+        d.prepare(`UPDATE preset_playlists SET is_active_dat = 0`).run()
+        d.prepare(`UPDATE preset_playlists SET is_active_dat = 1 WHERE id = ?`).run(nextStagedId)
+        setDomainModified('presets', true)
+      }
+    }
+  }
+
+  return getLayerInstances()
+}
+
+export function deleteLayerInstance(layerId: string): LayerInstance[] {
+  ensureDefaultLayerInstances()
+  const d = getDb()
+  const existing = getLayerInstanceById(layerId)
+  if (!existing) return getLayerInstances()
+  const countRow = d
+    .prepare(`SELECT COUNT(*) as c FROM layer_instances WHERE layer_type = ?`)
+    .get(existing.layerType) as { c: number }
+  if (Number(countRow?.c || 0) <= 1) {
+    throw new Error(
+      `Cannot delete the last remaining ${LAYER_TYPE_REGISTRY[existing.layerType].label} layer.`
+    )
+  }
+  d.prepare(`DELETE FROM layer_instances WHERE id = ?`).run(layerId)
+  return getLayerInstances()
+}
+
+export function markLayersUsingPlaylistModified(layerType: LayerType, playlistId: string): void {
+  if (!playlistId) return
+  try {
+    const d = getDb()
+    d.prepare(
+      `UPDATE layer_instances SET is_modified = 1 WHERE layer_type = ? AND staged_playlist_id = ?`
+    ).run(layerType, playlistId)
+  } catch {
+    // ignore
+  }
+}
+
+export function markLayerPublished(layerId: string): LayerInstance[] {
+  const d = getDb()
+  d.prepare(
+    `UPDATE layer_instances SET is_modified = 0, last_published_at = ? WHERE id = ?`
+  ).run(new Date().toISOString(), layerId)
+  return getLayerInstances()
+}
+
+export function syncPrimaryLayerStagedPlaylist(layerType: LayerType, playlistId: string): void {
+  try {
+    ensureDefaultLayerInstances()
+    const d = getDb()
+    const primary = d
+      .prepare(
+        `SELECT id FROM layer_instances WHERE layer_type = ? ORDER BY order_index ASC, code ASC LIMIT 1`
+      )
+      .get(layerType) as { id: string } | undefined
+    if (primary) {
+      d.prepare(
+        `UPDATE layer_instances SET staged_playlist_id = ?, is_modified = 1 WHERE id = ?`
+      ).run(playlistId, primary.id)
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function syncLayerObsSourceNames(
+  sources: Array<{ sourceId: string; name: string; kind: 'audio' | 'clip' | 'video' }>
+): LayerInstance[] {
+  ensureDefaultLayerInstances()
+  const d = getDb()
+  const byId = new Map(sources.map((s) => [s.sourceId, s]))
+  const layers = getLayerInstances()
+
+  for (const layer of layers) {
+    const expectedKind = LAYER_TYPE_REGISTRY[layer.layerType].obsKind
+    const matching = sources.filter((s) => s.kind === expectedKind)
+    if (layer.obsSourceId && byId.has(layer.obsSourceId)) {
+      const live = byId.get(layer.obsSourceId)!
+      if (live.name !== layer.obsSourceName) {
+        d.prepare(`UPDATE layer_instances SET obs_source_name = ? WHERE id = ?`).run(
+          live.name,
+          layer.id
+        )
+      }
+    } else if (layer.orderIndex === 0 && !layer.obsSourceId && matching.length > 0) {
+      d.prepare(
+        `UPDATE layer_instances SET obs_source_id = ?, obs_source_name = ? WHERE id = ?`
+      ).run(matching[0].sourceId, matching[0].name, layer.id)
+    }
+  }
+  return getLayerInstances()
 }

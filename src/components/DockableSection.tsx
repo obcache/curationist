@@ -26,6 +26,7 @@ interface DockableSectionProps {
   onMoveOrder?: (id: string, delta: -1 | 1) => void
   actions?: React.ReactNode
   style?: React.CSSProperties
+  dataTutorialId?: string
   children: React.ReactNode
 }
 
@@ -45,12 +46,15 @@ export const DockableSection: React.FC<DockableSectionProps> = ({
   onMoveOrder,
   actions,
   style,
+  dataTutorialId,
   children
 }) => {
   return (
     <div
       className={`dockable-section ${collapsed ? 'collapsed' : 'expanded'}`}
       style={style}
+      data-section-id={id}
+      data-tutorial-id={dataTutorialId}
     >
       <div
         className="section-header"

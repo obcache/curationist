@@ -1997,15 +1997,22 @@ export function setPresetsRating(presetIds: string[], rating: number): void {
   updatePresetRatingInMemoryCache(presetIds, clamped)
 }
 
-export function relabelPreset(presetId: string, newLabel: string): void {
+export function relabelPreset(presetIdOrItemId: string, newLabel: string): void {
   const trimmed = newLabel.trim()
   if (!trimmed || trimmed.includes('\n') || trimmed.includes('\r')) {
     throw new Error('Preset labels must be nonempty and fit on one line.')
   }
   const d = getDb()
   withTransaction(() => {
-    d.prepare(`UPDATE preset_items SET label = ? WHERE id = ?`).run(trimmed, presetId)
-    d.prepare(`UPDATE preset_playlist_items SET label = ? WHERE preset_id = ?`).run(trimmed, presetId)
+    const plItem = d
+      .prepare(`SELECT id, preset_id FROM preset_playlist_items WHERE id = ? LIMIT 1`)
+      .get(presetIdOrItemId) as { id: string; preset_id: string } | undefined
+    const targetPresetId = plItem?.preset_id || presetIdOrItemId
+
+    d.prepare(`UPDATE preset_items SET label = ? WHERE id = ?`).run(trimmed, targetPresetId)
+    d.prepare(
+      `UPDATE preset_playlist_items SET label = ? WHERE preset_id = ? OR id = ?`
+    ).run(trimmed, targetPresetId, presetIdOrItemId)
     setDomainModified('presets', true)
   })
   invalidatePresetLibraryCache()

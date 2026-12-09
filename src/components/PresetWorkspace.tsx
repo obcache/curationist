@@ -29,6 +29,7 @@ import {
 import { ContextMenu, type ContextMenuEntry } from './ContextMenu'
 import { DockableSection } from './DockableSection'
 import { extractNormalizedDir, FolderTreeFilter } from './FolderTreeFilter'
+import { LayerInstanceSelector } from './LayerInstanceSelector'
 import { ManagedStorageSelector } from './ManagedStorageSelector'
 import { ObsLedToggle } from './ObsSourceSettingsModal'
 import { ProjectMPreviewPanel } from './ProjectMPreviewPanel'
@@ -36,9 +37,11 @@ import { StarRatingCell } from './StarRatingCell'
 import { useColumnOrder } from '../hooks/useColumnOrder'
 import { useResizableColumns } from '../hooks/useResizableColumns'
 import { useVirtualTable } from '../hooks/useVirtualTable'
+import { startSidebarSectionResize } from '../utils/sidebarResize'
 import type { PanelViewItem } from './TitleBar'
 import type {
   AppSettings,
+  LayerInstance,
   ObsConnectionState,
   PresetInspectionResult,
   PresetItem,
@@ -79,6 +82,26 @@ interface PresetWorkspaceProps {
   obsConnection: ObsConnectionState
   selectedObsVideoSourceId: string
   onSelectObsVideoSourceId: (id: string) => void
+  layers?: LayerInstance[]
+  selectedLayerId?: string
+  liveByLayerId?: Record<string, boolean>
+  onSelectLayerId?: (layerId: string) => void
+  onCreateLayer?: (opts?: {
+    name?: string
+    obsSourceId?: string
+    obsSourceName?: string
+  }) => Promise<LayerInstance | null>
+  onUpdateLayer?: (
+    layerId: string,
+    patch: {
+      name?: string
+      obsSourceId?: string
+      obsSourceName?: string
+      stagedPlaylistId?: string | null
+    }
+  ) => Promise<void>
+  onDeleteLayer?: (layerId: string) => Promise<void>
+  onPublishLayer?: (layerId: string) => Promise<void>
 }
 
 const PRESET_SECTIONS_STORAGE_KEY = 'curationist:preset-sections:v3'
@@ -129,8 +152,32 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
   onToggleObsVideoMode,
   obsConnection,
   selectedObsVideoSourceId,
-  onSelectObsVideoSourceId
+  onSelectObsVideoSourceId,
+  layers = [],
+  selectedLayerId = 'P01',
+  liveByLayerId = {},
+  onSelectLayerId,
+  onCreateLayer,
+  onUpdateLayer,
+  onDeleteLayer,
+  onPublishLayer
 }) => {
+  const currentLayer = useMemo(
+    () => layers.find((l) => l.id === selectedLayerId) || layers[0] || null,
+    [layers, selectedLayerId]
+  )
+  const activeLayerCode = currentLayer?.code || selectedLayerId || 'P01'
+
+  const stagedLayersByPlaylistId = useMemo(() => {
+    const map = new Map<string, LayerInstance[]>()
+    for (const l of layers) {
+      if (!l.stagedPlaylistId) continue
+      const arr = map.get(l.stagedPlaylistId) || []
+      arr.push(l)
+      map.set(l.stagedPlaylistId, arr)
+    }
+    return map
+  }, [layers])
   const [sections, setSections] = useState<SectionLayoutState[]>(loadInitialPresetSections)
 
   const [centerTopRatio, setCenterTopRatio] = useState<number>(() => {
@@ -542,9 +589,25 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
   const plVirtual = useVirtualTable(sortedPlaylistItems.length, 26, 24)
 
   const activeDatPlaylist: PresetPlaylist | null = useMemo(
-    () => state.playlists.find((p) => p.isActiveDat) || null,
-    [state.playlists]
+    () =>
+      (currentLayer?.stagedPlaylistId &&
+        state.playlists.find((p) => p.id === currentLayer.stagedPlaylistId)) ||
+      state.playlists.find((p) => p.isActiveDat) ||
+      null,
+    [currentLayer?.stagedPlaylistId, state.playlists]
   )
+
+  const stagePresetPlaylistForLayer = async (playlistId: string) => {
+    const plName = state.playlists.find((p) => p.id === playlistId)?.name || 'playlist'
+    if (currentLayer && onUpdateLayer) {
+      await onUpdateLayer(currentLayer.id, { stagedPlaylistId: playlistId })
+      onNotify(`Staged "${plName}" as ACTIVE ${activeLayerCode} preset playlist (Modified)`)
+      return
+    }
+    const next = await window.curationist.setActivePresetPlaylist(playlistId)
+    onStateChange(next)
+    onNotify(`Staged "${plName}" as ACTIVE ${activeLayerCode} preset playlist (Modified)`)
+  }
 
   // Inspect single selected preset
   const primaryInspectedPresetId = useMemo(() => {
@@ -799,19 +862,57 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
     })
   }
 
-  const handleRenameSinglePresetById = (presetId: string) => {
-    const p = presetByIdMap.get(presetId)
-    if (!p) return
-    openPrompt('Rename Preset Display Label', p.label, async (val) => {
-      const next = await window.curationist.relabelPreset(p.id, val)
+  const handleRenameSinglePresetById = (presetIdOrItemId: string, fallbackLabel?: string) => {
+    const p = presetByIdMap.get(presetIdOrItemId)
+    let resolvedId = p?.id || presetIdOrItemId
+    let currentLabel = p?.label || fallbackLabel || ''
+
+    if (!currentLabel) {
+      for (const pl of state.playlists) {
+        const hit = (pl.items || []).find(
+          (it) => it.id === presetIdOrItemId || it.presetId === presetIdOrItemId
+        )
+        if (hit) {
+          resolvedId = hit.presetId || hit.id
+          currentLabel = hit.label
+          break
+        }
+      }
+    }
+    if (!currentLabel && inspection && inspection.id === presetIdOrItemId) {
+      currentLabel = inspection.label
+    }
+    if (!resolvedId) return
+
+    openPrompt('Rename Preset Display Label', currentLabel, async (val) => {
+      const next = await window.curationist.relabelPreset(resolvedId, val)
       onStateChange(next)
       onNotify(`Relabeled preset to "${val}"`)
     })
   }
 
   const handleRenameSinglePreset = () => {
-    if (selectedPresetIds.length !== 1) return
-    handleRenameSinglePresetById(selectedPresetIds[0])
+    if (selectedPresetIds.length === 1) {
+      handleRenameSinglePresetById(selectedPresetIds[0])
+      return
+    }
+    if (selectedPlaylist && selectedPlaylistItemIds.length === 1) {
+      const item = (selectedPlaylist.items || []).find(
+        (it) => it.id === selectedPlaylistItemIds[0]
+      )
+      if (item) {
+        handleRenameSinglePresetById(item.presetId || item.id, item.label)
+      }
+    }
+  }
+
+  const handleRenameSelectedPlaylistItem = () => {
+    if (!selectedPlaylist || selectedPlaylistItemIds.length !== 1) return
+    const item = (selectedPlaylist.items || []).find(
+      (it) => it.id === selectedPlaylistItemIds[0]
+    )
+    if (!item) return
+    handleRenameSinglePresetById(item.presetId || item.id, item.label)
   }
 
   const handleAddPresetsByIdsToPlaylist = async (
@@ -874,6 +975,10 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
   const handlePublishPresets = async () => {
     setBusy(true)
     try {
+      if (currentLayer && onPublishLayer) {
+        await onPublishLayer(currentLayer.id)
+        return
+      }
       const res = await window.curationist.publishPresets()
       onStateChange(res.state)
       onNotify(
@@ -1417,6 +1522,14 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
       },
       { type: 'separator', id: 'sep-pl-move' },
       {
+        id: 'rename-pl-preset',
+        label: 'Rename Display Label...',
+        icon: <Edit3 size={12} />,
+        disabled: count !== 1,
+        onClick: () =>
+          handleRenameSinglePresetById(item.presetId || item.id, item.label)
+      },
+      {
         id: 'move-pl-up',
         label: `Move Up (${count})`,
         icon: <ArrowUp size={12} />,
@@ -1493,6 +1606,7 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
             canMoveDown={canMoveDown}
             onMoveOrder={moveSectionOrder}
             style={style}
+            dataTutorialId="preset-projectm-panel"
           >
             <ProjectMPreviewPanel
               activePresetPath={activePreviewPresetPath}
@@ -1611,13 +1725,76 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
                 const isSelected = pl.id === selectedPlaylistId
                 const isDragTarget = dragOverPlaylistId === `all-${pl.id}`
                 const isPlayingThis = isPlaylistPlaying && playingPlaylistId === pl.id
+                const isActiveForLayer = activeDatPlaylist?.id === pl.id
                 return (
                   <div
                     key={pl.id}
-                    className={`list-row ${isSelected ? 'selected' : ''} ${
-                      isDragTarget ? 'drag-target-playlist' : ''
-                    }`}
+                    className={`list-row ${isActiveForLayer ? 'playlist-active-obs' : ''} ${
+                      isSelected ? 'playlist-selected-source' : ''
+                    } ${isDragTarget ? 'drag-target-playlist' : ''}`}
                     draggable
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setSelectedPlaylistId(pl.id)
+                      setContextMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        entries: [
+                          {
+                            id: 'preset-pl-promote',
+                            label: isActiveForLayer
+                              ? `Active ${activeLayerCode} Staging Playlist`
+                              : `Promote to ${activeLayerCode} Staging`,
+                            icon: <UploadCloud size={13} />,
+                            disabled: isActiveForLayer,
+                            onClick: () => void stagePresetPlaylistForLayer(pl.id)
+                          },
+                          {
+                            id: 'preset-pl-play',
+                            label: `Play Preset Playlist "${pl.name}"`,
+                            icon: <Play size={13} />,
+                            disabled: pl.itemCount === 0,
+                            onClick: () => handlePlayPresetPlaylist(pl, 0)
+                          },
+                          { type: 'separator', id: 'sep-ppl-1' },
+                          {
+                            id: 'preset-pl-rename',
+                            label: 'Rename Playlist...',
+                            icon: <Edit3 size={13} />,
+                            onClick: () =>
+                              openPrompt('Rename Preset Playlist', pl.name, async (val) => {
+                                const next = await window.curationist.renamePresetPlaylist(
+                                  pl.id,
+                                  val
+                                )
+                                onStateChange(next)
+                              })
+                          },
+                          {
+                            id: 'preset-pl-dup',
+                            label: 'Duplicate Playlist',
+                            icon: <Copy size={13} />,
+                            onClick: async () => {
+                              const res = await window.curationist.duplicatePresetPlaylist(pl.id)
+                              onStateChange(res.state)
+                              setSelectedPlaylistId(res.newId)
+                            }
+                          },
+                          { type: 'separator', id: 'sep-ppl-2' },
+                          {
+                            id: 'preset-pl-del',
+                            label: `Delete Playlist "${pl.name}"`,
+                            icon: <Trash2 size={13} />,
+                            danger: true,
+                            onClick: async () => {
+                              const next = await window.curationist.deletePresetPlaylist(pl.id)
+                              onStateChange(next)
+                            }
+                          }
+                        ]
+                      })
+                    }}
                     onDragStart={(e) => {
                       e.dataTransfer.setData(
                         'application/x-curationist-preset-playlist-id',
@@ -1677,7 +1854,16 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
                       <span className="list-row-title">{pl.name}</span>
                     </div>
                     <div className="list-row-meta">
-                      {pl.isActiveDat && <span className="badge synced">Active .dat</span>}
+                      {(stagedLayersByPlaylistId.get(pl.id) || (activeDatPlaylist?.id === pl.id ? [{ id: activeLayerCode, code: activeLayerCode }] : [])).map((l) => (
+                        <span
+                          key={l.id}
+                          className="badge synced"
+                          style={{ opacity: l.code === activeLayerCode ? 1 : 0.72 }}
+                          title={`Staged as active preset playlist for layer ${l.code}`}
+                        >
+                          ACTIVE {l.code}
+                        </span>
+                      ))}
                       <span>{pl.itemCount}</span>
                       <button
                         className="icon-btn accent"
@@ -1699,15 +1885,13 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
                       >
                         {isPlayingThis ? <Square size={10} /> : <Play size={11} />}
                       </button>
-                      {!pl.isActiveDat && (
+                      {activeDatPlaylist?.id !== pl.id && (
                         <button
                           className="icon-btn accent"
-                          title="Stage as Active playlist.dat Target"
+                          title={`Promote to ${activeLayerCode} Staging`}
                           onClick={async (e) => {
                             e.stopPropagation()
-                            const next = await window.curationist.setActivePresetPlaylist(pl.id)
-                            onStateChange(next)
-                            onNotify(`Staged "${pl.name}" as active playlist.dat target (Modified)`)
+                            await stagePresetPlaylistForLayer(pl.id)
                           }}
                         >
                           <ArrowRight size={12} />
@@ -1737,6 +1921,7 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
             canMoveDown={canMoveDown}
             onMoveOrder={moveSectionOrder}
             style={style}
+            dataTutorialId="preset-libraries-panel"
             actions={
               <>
                 <button
@@ -1866,10 +2051,10 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
           <DockableSection
             key={sec.id}
             id={sec.id}
-            title="Active library.json & playlist.dat"
+            title={`Active ${activeLayerCode} Preset Playlist`}
             count={activeDatPlaylist?.itemCount || 0}
-            badgeText={state.isModified ? 'MODIFIED' : 'SYNCED'}
-            badgeVariant={state.isModified ? 'modified' : 'synced'}
+            badgeText={(currentLayer ? currentLayer.isModified : state.isModified) ? 'MODIFIED' : 'SYNCED'}
+            badgeVariant={(currentLayer ? currentLayer.isModified : state.isModified) ? 'modified' : 'synced'}
             side={sec.side}
             collapsed={sec.collapsed}
             onToggleCollapse={toggleCollapse}
@@ -1879,6 +2064,7 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
             canMoveDown={canMoveDown}
             onMoveOrder={moveSectionOrder}
             style={style}
+            dataTutorialId="preset-active-obs-panel"
             actions={
               <>
                 <button
@@ -2079,6 +2265,11 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
                       setSelectedPlaylistId(activeDatPlaylist.id)
                       setSelectedPlaylistItemIds([item.id])
                     }}
+                    onContextMenu={(e) => {
+                      setSelectedPlaylistId(activeDatPlaylist.id)
+                      setSelectedPlaylistItemIds([item.id])
+                      handlePlaylistItemContextMenu(e, item)
+                    }}
                     onDoubleClick={(e) => handlePreviewPreset(item.presetId || item.id, e)}
                   >
                     <div className="list-row-main">
@@ -2100,6 +2291,16 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
                           {'★'.repeat(item.rating || 0)}
                         </span>
                       )}
+                      <button
+                        className="icon-btn"
+                        title="Rename Preset Display Label"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleRenameSinglePresetById(item.presetId || item.id, item.label)
+                        }}
+                      >
+                        <Edit3 size={11} />
+                      </button>
                       <button
                         className="icon-btn accent"
                         title="Preview Preset in projectM"
@@ -2129,6 +2330,7 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
             canMoveDown={canMoveDown}
             onMoveOrder={moveSectionOrder}
             style={style}
+            dataTutorialId="preset-inspector-panel"
           >
             {!inspection ? (
               <div className="empty-placeholder">
@@ -2159,7 +2361,7 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
                     </button>
                     <button
                       className="vscode-btn"
-                      onClick={handleRenameSinglePreset}
+                      onClick={() => handleRenameSinglePresetById(inspection.id, inspection.label)}
                       title="Rename Friendly Display Label"
                     >
                       <Edit3 size={11} /> Relabel
@@ -2287,10 +2489,14 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
     [sections]
   )
 
-  const startResize = (side: SidebarSide, e: React.MouseEvent) => {
+  const startResize = (side: SidebarSide, e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault()
+    const handleEl = e.currentTarget
     const startX = e.clientX
     const initialWidth = side === 'left' ? leftWidth : rightWidth
+    handleEl.classList.add('dragging')
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
     const onMove = (ev: MouseEvent) => {
       const delta = ev.clientX - startX
       if (side === 'left') {
@@ -2300,6 +2506,9 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
       }
     }
     const onUp = () => {
+      handleEl.classList.remove('dragging')
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
@@ -2307,12 +2516,17 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
     window.addEventListener('mouseup', onUp)
   }
 
-  const startCenterVerticalResize = (e: React.MouseEvent) => {
+  const startCenterVerticalResize = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault()
     const container = centerSplitContainerRef.current
     if (!container) return
     const rect = container.getBoundingClientRect()
     if (rect.height <= 0) return
+
+    const handleEl = e.currentTarget
+    handleEl.classList.add('dragging')
+    document.body.style.cursor = 'row-resize'
+    document.body.style.userSelect = 'none'
 
     const onMove = (ev: MouseEvent) => {
       const r = container.getBoundingClientRect()
@@ -2321,6 +2535,9 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
       updateCenterTopRatio(ratio)
     }
     const onUp = () => {
+      handleEl.classList.remove('dragging')
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
@@ -2332,44 +2549,16 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
     secA: SectionLayoutState,
     secB: SectionLayoutState,
     containerRef: React.RefObject<HTMLDivElement | null>,
-    e: React.MouseEvent
+    e: React.MouseEvent<HTMLDivElement>
   ) => {
-    e.preventDefault()
-    const container = containerRef.current
-    if (!container) return
-    const containerHeight = container.getBoundingClientRect().height
-    if (containerHeight <= 0) return
-
-    const startY = e.clientY
-    const startSizeA = secA.size || 1
-    const startSizeB = secB.size || 1
-    const totalSize = startSizeA + startSizeB
-
-    document.body.style.cursor = 'row-resize'
-    document.body.style.userSelect = 'none'
-
-    const onMove = (ev: MouseEvent) => {
-      const deltaY = ev.clientY - startY
-      const deltaRatio = (deltaY / containerHeight) * totalSize * 2
-      const newSizeA = Math.max(0.2, startSizeA + deltaRatio)
-      const newSizeB = Math.max(0.2, totalSize - (newSizeA - startSizeA))
-      updateSections((prev) =>
-        prev.map((s) => {
-          if (s.id === secA.id) return { ...s, size: newSizeA }
-          if (s.id === secB.id) return { ...s, size: newSizeB }
-          return s
-        })
-      )
-    }
-
-    const onUp = () => {
-      document.body.style.cursor = ''
-      document.body.style.userSelect = ''
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
-    }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
+    startSidebarSectionResize({
+      secA,
+      secB,
+      container: containerRef.current,
+      event: e,
+      updateSections,
+      minSectionPx: 60
+    })
   }
 
   const renderSidebarSections = (
@@ -2435,6 +2624,25 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
       <div className="center-editor-pane">
         <div className="editor-tabbar">
           <div className="editor-tabs">
+            {onSelectLayerId && onCreateLayer && onUpdateLayer && onDeleteLayer && onPublishLayer && (
+              <LayerInstanceSelector
+                layerType="preset"
+                layers={layers}
+                selectedLayerId={selectedLayerId}
+                obsConnection={obsConnection}
+                liveByLayerId={liveByLayerId}
+                playlists={state.playlists.map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  itemCount: p.itemCount
+                }))}
+                onSelectLayerId={onSelectLayerId}
+                onCreateLayer={onCreateLayer}
+                onUpdateLayer={onUpdateLayer}
+                onDeleteLayer={onDeleteLayer}
+                onPublishLayer={onPublishLayer}
+              />
+            )}
             <div
               className={`editor-tab ${centerTab === 'split' ? 'active' : ''}`}
               onClick={() => setCenterTab('split')}
@@ -2519,7 +2727,7 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
                   overflow: 'hidden'
                 }}
               >
-                <div className="editor-toolbar">
+                <div className="editor-toolbar" data-tutorial-id="preset-table-toolbar">
                   <div className="editor-toolbar-group" style={{ flex: 1, maxWidth: 460 }}>
                     <input
                       className="vscode-input"
@@ -2560,6 +2768,7 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
                       className="vscode-btn"
                       onClick={() => void handleOpenMilkLabNew()}
                       title="Create a new .milk preset in milkLab Preset IDE"
+                      data-tutorial-id="milklab-new-btn"
                     >
                       <Code2 size={12} /> New in milkLab
                     </button>
@@ -2568,6 +2777,7 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
                       disabled={selectedPresetIds.length === 0}
                       onClick={() => void handleOpenMilkLabEdit(selectedPresetIds[0])}
                       title="Edit selected .milk preset in milkLab Preset IDE"
+                      data-tutorial-id="milklab-edit-btn"
                     >
                       <Edit3 size={12} /> Edit in milkLab
                     </button>
@@ -2872,23 +3082,15 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
                   </div>
 
                   <div className="playlist-toolbar-center">
-                    {selectedPlaylist?.isActiveDat ? (
-                      <span className="badge synced">Staged for Active playlist.dat</span>
+                    {selectedPlaylist && activeDatPlaylist?.id === selectedPlaylist.id ? (
+                      <span className="badge synced">ACTIVE {activeLayerCode}</span>
                     ) : (
                       selectedPlaylist && (
                         <button
                           className="vscode-btn"
-                          onClick={async () => {
-                            const next = await window.curationist.setActivePresetPlaylist(
-                              selectedPlaylist.id
-                            )
-                            onStateChange(next)
-                            onNotify(
-                              `Staged "${selectedPlaylist.name}" for playlist.dat (Modified)`
-                            )
-                          }}
+                          onClick={() => void stagePresetPlaylistForLayer(selectedPlaylist.id)}
                         >
-                          <ArrowRight size={11} /> Stage for playlist.dat
+                          <ArrowRight size={11} /> Stage for {activeLayerCode}
                         </button>
                       )
                     )}
@@ -2902,6 +3104,14 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
                       title="Add selected library presets to this playlist"
                     >
                       <Plus size={12} /> Add Selected Presets ({selectedPresetIds.length})
+                    </button>
+                    <button
+                      className="vscode-btn"
+                      disabled={!selectedPlaylist || selectedPlaylistItemIds.length !== 1}
+                      onClick={handleRenameSelectedPlaylistItem}
+                      title="Rename selected preset display label (F2)"
+                    >
+                      <Edit3 size={12} /> Rename
                     </button>
                     <button
                       className="icon-btn"
@@ -2958,6 +3168,14 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
                           active={obsVideoMode}
                           connected={obsConnection.connected}
                           kind="video"
+                          layerCode={activeLayerCode}
+                          layers={layers}
+                          selectedLayerId={selectedLayerId}
+                          liveByLayerId={liveByLayerId}
+                          onSelectLayerId={onSelectLayerId}
+                          onCreateLayer={() => {
+                            void onCreateLayer?.()
+                          }}
                           onToggle={onToggleObsVideoMode}
                         />
                         <button
@@ -3003,6 +3221,9 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
                       setSelectedPlaylistItemIds(
                         (selectedPlaylist?.items || []).map((it) => it.id)
                       )
+                    } else if (e.key === 'F2' && selectedPlaylistItemIds.length === 1) {
+                      e.preventDefault()
+                      handleRenameSelectedPlaylistItem()
                     } else if (e.key === 'Delete' && selectedPlaylistItemIds.length > 0) {
                       handleRemoveSelectedPlaylistItems()
                     }
@@ -3314,7 +3535,18 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
 
       {/* Delete from Disk Confirmation Modal */}
       {deleteDiskConfirm && (
-        <div className="modal-backdrop" onClick={() => setDeleteDiskConfirm(null)}>
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && e.currentTarget.dataset.backdropDown === '1') {
+              setDeleteDiskConfirm(null)
+            }
+            e.currentTarget.dataset.backdropDown = '0'
+          }}
+        >
           <div
             className="modal-window"
             style={{ width: 430 }}
@@ -3359,7 +3591,18 @@ export const PresetWorkspace: React.FC<PresetWorkspaceProps> = ({
 
       {/* Quick Prompt Modal */}
       {promptModal && (
-        <div className="modal-backdrop" onClick={() => setPromptModal(null)}>
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            e.currentTarget.dataset.backdropDown = e.target === e.currentTarget ? '1' : '0'
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && e.currentTarget.dataset.backdropDown === '1') {
+              setPromptModal(null)
+            }
+            e.currentTarget.dataset.backdropDown = '0'
+          }}
+        >
           <form
             className="modal-window"
             style={{ width: 400 }}

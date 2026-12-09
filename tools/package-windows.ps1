@@ -51,7 +51,7 @@ if ($normStage.StartsWith($normDist)) {
     throw "Staging directory ($stageDir) must never be inside Vite output directory ($distDir)."
 }
 
-# Automatically bump patch version in package.json, installer/curationist.iss, and vendor/obs-plugin/milkyway-install.json
+# Automatically bump patch version in package.json, installer/curationist.iss, data/manifest.json, and curationist-install.json
 if (-not $NoBump) {
     node (Join-Path $PSScriptRoot "bump-version.mjs")
     if ($LASTEXITCODE -ne 0) {
@@ -171,11 +171,11 @@ if (Test-Path -LiteralPath $vendorMilkLabDir) {
     }
 }
 
-# Copy bundled milkyWay OBS Plugin (milkyWay Audio & milkyWay Video) to resources\obs-plugin
+# Copy bundled Curationist OBS Plugin (Audio, Video & Visualizer) to resources\obs-plugin
 $vendorObsPluginDir = Join-Path $repoRoot "vendor\obs-plugin"
 $stagedObsPluginDir = Join-Path $stageDir "resources\obs-plugin"
 if (Test-Path -LiteralPath $vendorObsPluginDir) {
-    Write-Host "==> Staging milkyWay OBS Plugin payload into resources\obs-plugin..." -ForegroundColor Cyan
+    Write-Host "==> Staging Curationist OBS Plugin payload into resources\obs-plugin..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Path $stagedObsPluginDir -Force | Out-Null
     robocopy $vendorObsPluginDir $stagedObsPluginDir /E /MT:8 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) {

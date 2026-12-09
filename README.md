@@ -2,7 +2,7 @@
 
 **A desktop media curation studio and native OBS Studio 33+ plugin suite for live audio playlists, zero-copy video loops, and audio-reactive projectM / MilkDrop GPU visualizers.**
 
-[![Version](https://img.shields.io/badge/version-1.2.4-0078d4?style=flat-square)](https://github.com/obcache/curationist/releases)
+[![Version](https://img.shields.io/badge/version-1.3.0-0078d4?style=flat-square)](https://github.com/obcache/curationist/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-1e222d?style=flat-square)](#system-requirements)
 [![OBS Studio](https://img.shields.io/badge/OBS%20Studio-33.0%2B-4ec9b0?style=flat-square)](#native-obs-studio-sources)
 [![Studio](https://img.shields.io/badge/by-sorryneedboost.com-c678dd?style=flat-square)](https://sorryneedboost.com)
@@ -20,14 +20,16 @@ Instead of juggling external media players, fragile browser sources, and scatter
 ### What's Included in One Installer
 
 1. **Curationist Desktop Studio** — Three dedicated curation workspaces (`Audio`, `Video`, `Visualizer`) plus a persistent **Universal Control Surface** with detachable popout windows and fullscreen Performance Mode.
-2. **Native C++ OBS Studio Plugin Bundle** (`Curationist Audio`, `Curationist Video`, `Curationist Visualizer`) — Installed directly into `%ProgramData%\obs-studio\plugins\milkyway` via the built-in Setup Wizard.
+2. **Native C++ OBS Studio Plugin Bundle** (`Curationist Audio`, `Curationist Video`, `Curationist Visualizer`) — Installed directly into `%ProgramData%\obs-studio\plugins\curationist` via the built-in Setup Wizard.
 3. **Bundled `milkLab` Preset IDE** — A built-in MilkDrop `.milk` preset editor with live projectM equation linting and automatic two-way library sync.
+
+> **Documentation:** Read the [Comprehensive User Guide (UX Control Reference & Glossary)](docs/USER_GUIDE.md) or press `F1` inside Curationist Studio (or use the Master Row-1 **Help** and **Tutorial** LED buttons).
 
 ---
 
-## What's New in v1.2.4
+## What's New in v1.3.0
 
-> *This section serves as the release notes for **v1.2.4** (`Curationist-1.2.4-win11-x64.exe`).*
+> *This section serves as the release notes for **v1.3.0** (`Curationist-1.3.0-win11-x64.exe`).*
 
 - **Guided 2-Step Welcome & OBS Setup Wizard** — Detects your OBS Studio 33+ installation, installs or updates the native C++ plugin bundle in one click (with automatic SHA-256 update checks), and walks you through OBS WebSocket authentication and persistent auto-connect.
 - **Native `Curationist Video` Source & Video Workspace (`Ctrl+2`)** — Full video clip library management, folder-tree filtering, star ratings, multi-playlist staging, local preview shuttle, and zero-copy OBS video playback (`MP4`, `MKV`, `WEBM`, `MOV`, `AVI`, `M4V`).
@@ -82,7 +84,7 @@ The bundled C++ OBS plugin adds three dedicated sources to OBS Studio's **Add So
 ## Quick Start & OBS Setup
 
 ### Step 1: Install Curationist
-1. Download **`Curationist-1.2.4-win11-x64.exe`** from the [Releases](https://github.com/obcache/curationist/releases) page.
+1. Download **`Curationist-1.3.0-win11-x64.exe`** from the [Releases](https://github.com/obcache/curationist/releases) page.
 2. Run the installer and launch **Curationist**.
 
 ### Step 2: Install the Native OBS Studio Plugin
@@ -91,7 +93,7 @@ On first launch, the **Welcome & OBS Integration Setup Wizard** opens automatica
 ![Welcome & OBS Integration Setup Wizard — Step 1: Native OBS Studio Plugins](docs/screenshots/setup-wizard-step1-plugin.jpg)
 
 1. Verify that your **OBS Studio 33+** installation is detected (or click **Locate OBS...** to select `obs64.exe` if installed in a custom location).
-2. Click **Install OBS Plugin Now** to install the native C++ bundle into `%ProgramData%\obs-studio\plugins\milkyway`.
+2. Click **Install OBS Plugin Now** to install the native C++ bundle into `%ProgramData%\obs-studio\plugins\curationist`.
 3. Restart **OBS Studio** so OBS loads the three new scene sources.
 
 ### Step 3: Enable & Connect OBS WebSocket
@@ -135,7 +137,7 @@ Click **Next: OBS WebSocket Setup** inside the wizard:
 - **Operating System:** Windows 11 64-bit (Build 22000 or newer, x64)
 - **OBS Studio:** OBS Studio **33.0 or newer** (64-bit) with built-in WebSocket Server v5 enabled
 - **Graphics:** DirectX 11 / OpenGL-capable GPU (for OBS shader effects and real-time projectM / MilkDrop rendering)
-- **Local Data:** All libraries, playlists, and preferences are stored locally in `%AppData%\curationist` (SQLite); published OBS queues and deduplicated assets are staged atomically in `%AppData%\milkyWay\published`.
+- **Local Data:** All libraries, playlists, and preferences are stored locally in `%AppData%\curationist` (SQLite); published OBS queues and deduplicated assets are staged atomically in `%AppData%\Curationist\published`.
 
 ---
 
@@ -171,7 +173,7 @@ npm run package
 
 ## Open-Source Notices & Credits
 
-The bundled native OBS plugin (`milkyway.dll` / `milkyway-projectm.dll`) incorporates and links against open-source software whose full license texts are distributed inside `vendor/obs-plugin/licenses/`:
+The bundled native OBS plugin (`curationist.dll` / `milkyway-projectm.dll`) incorporates and links against open-source software whose full license texts are distributed inside `vendor/obs-plugin/licenses/`:
 
 - **projectM v4** (separately replaceable shared library) — LGPL-2.1
 - **OBS Studio Host API** — GPL-2.0 or later (OBS runtime & FFmpeg DLLs are provided by the user's installed OBS Studio distribution and are not redistributed)
